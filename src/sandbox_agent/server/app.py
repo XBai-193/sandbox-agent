@@ -1,0 +1,497 @@
+"""HTTP 层：给前端用的 REST + SSE 接口。
+
+为什么是 SSE 而不是 WebSocket：这里只有"服务端单向推事件"，
+SSE 走普通 HTTP、能穿透大多数代理、前端用 fetch 流解析即可，运维成本最低。
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import logging
+import queue
+import shutil
+import tempfile
+import threading
+from collections.abc import Iterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated, Any
+from urllib.parse import quote
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from langchain_core.callbacks import BaseCallbackHandler
+from pydantic import BaseModel, Field
+
+from ..config import Settings, load_settings
+from ..ingest import ALLOWED_SUFFIXES, UploadRejected, safe_name
+from ..logging_setup import setup_logging
+from ..runner import execute_turn
+from ..sandbox.runtime import artifact_kind
+from .manager import SessionManager, WebSession
+
+logger = logging.getLogger(__name__)
+
+ROOT = Path(__file__).resolve().parents[3]
+WEB_DIST = ROOT / "web" / "dist"
+
+
+class MessageIn(BaseModel):
+    content: str = Field(min_length=1, max_length=8000)
+
+
+class ToolStream(BaseCallbackHandler):
+    """把工具调用转成 SSE 事件；不打印、不阻塞。
+
+    事件带上 ``id``（LangGraph 的 run_id）：模型可能并行调用多个工具，
+    只靠"最后一个运行中的步骤"匹配会串位。
+    """
+
+    def __init__(self, emit: Any) -> None:
+        self._emit = emit
+
+    def on_tool_start(self, serialized: dict[str, Any], input_str: Any, **kwargs: Any) -> None:
+        name = (serialized or {}).get("name", "tool")
+        run_id = str(kwargs.get("run_id") or name)
+        # LangChain 的 input_str 是 Python repr（单引号），kwargs["inputs"] 才是干净的 dict
+        args = _parse_tool_args(kwargs.get("inputs") or input_str)
+        payload: dict[str, Any] = {"id": run_id, "name": name}
+        if name == "run_python":
+            payload["code"] = str(args.get("code") or "")[:12000]
+            payload["purpose"] = str(args.get("purpose") or "")[:200]
+        elif args.get("filename"):
+            payload["target"] = str(args.get("filename"))[:200]
+        logger.info("调用工具 %s%s", name, f" · {payload.get('purpose')}" if payload.get("purpose") else "")
+        self._emit("tool_start", payload)
+
+    def on_tool_end(self, output: Any, **kwargs: Any) -> None:
+        text = getattr(output, "content", output)
+        text = str(text or "").strip()
+        summary = text.splitlines()[0] if text else "（无返回）"
+        logger.info("工具返回 · %s", summary[:100])
+        self._emit(
+            "tool_end",
+            {
+                "id": str(kwargs.get("run_id") or ""),
+                "summary": summary[:180],
+                "ok": "成功" in summary,
+            },
+        )
+
+
+def _parse_tool_args(raw: Any) -> dict[str, Any]:
+    """兼容三种形态：dict、JSON 字符串、Python repr 字符串。"""
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        parsed: Any = json.loads(raw)
+    except json.JSONDecodeError:
+        try:
+            parsed = ast.literal_eval(raw)
+        except (ValueError, SyntaxError):
+            return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+class TokenStream(BaseCallbackHandler):
+    """模型流式输出：答案逐 token 推，工具参数按"当前已生成的代码"整段推。
+
+    工具参数是**不完整 JSON**（`{"code": "import pandas`），直接发原文前端没法看，
+    所以这里边累积边把 ``code`` 字段解码出一个前缀；每次发完整前缀（幂等 set），
+    避免前后端做增量拼接时错位。
+    """
+
+    def __init__(self, emit: Any) -> None:
+        self._emit = emit
+        self._buffers: dict[int, str] = {}
+
+    def on_llm_new_token(self, token: str, **kwargs: Any) -> None:
+        if token:
+            self._emit("token", {"text": token})
+
+        # 回调给的是 ChatGenerationChunk，tool_call_chunks 在它的 .message 上
+        generation = kwargs.get("chunk")
+        message = getattr(generation, "message", generation)
+        for piece in getattr(message, "tool_call_chunks", None) or []:
+            index = int(piece.get("index") or 0)
+            fragment = piece.get("args") or ""
+            if not fragment:
+                continue
+            buffer = self._buffers.get(index, "") + fragment
+            self._buffers[index] = buffer
+            code = decode_partial_json_field(buffer, "code")
+            if code:
+                self._emit("code", {"index": index, "code": code[:12000]})
+
+
+def decode_partial_json_field(raw: str, key: str) -> str:
+    """从不完整的 JSON 文本里，尽力解码出某个字符串字段的当前值。"""
+    marker = raw.find(f'"{key}"')
+    if marker < 0:
+        return ""
+    colon = raw.find(":", marker + len(key) + 2)
+    if colon < 0:
+        return ""
+    pos = colon + 1
+    while pos < len(raw) and raw[pos] in " \t\r\n":
+        pos += 1
+    if pos >= len(raw) or raw[pos] != '"':
+        return ""
+    pos += 1
+
+    out: list[str] = []
+    escaped = False
+    while pos < len(raw):
+        char = raw[pos]
+        if escaped:
+            escaped = False
+            if char == "n":
+                out.append("\n")
+            elif char == "t":
+                out.append("\t")
+            elif char == "r":
+                out.append("\r")
+            elif char == "u":
+                hex4 = raw[pos + 1 : pos + 5]
+                if len(hex4) < 4:
+                    break
+                try:
+                    out.append(chr(int(hex4, 16)))
+                except ValueError:
+                    break
+                pos += 4
+            elif char in '"\\/':
+                out.append(char)
+            else:
+                out.append(char)
+        elif char == "\\":
+            escaped = True
+        elif char == '"':
+            break
+        else:
+            out.append(char)
+        pos += 1
+    return "".join(out)
+
+
+def create_app(
+    settings: Settings | None = None,
+    agent_factory: Any | None = None,
+) -> FastAPI:
+    """``agent_factory`` 用于测试注入脚本模型；生产走默认的 build_agent。"""
+    settings = settings or load_settings()
+    settings.ensure_dirs()
+    manager = SessionManager(settings, agent_factory=agent_factory)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> Iterator[None]:
+        yield
+        manager.close_all()
+
+    app = FastAPI(
+        title="sandbox-agent",
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url="/api/docs",
+        openapi_url="/api/openapi.json",
+    )
+
+    def resolve(session_id: str) -> WebSession:
+        try:
+            return manager.get(session_id)
+        except KeyError as exc:
+            raise HTTPException(404, "会话不存在或已过期") from exc
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "model": settings.model,
+            "base_url": settings.model_base_url,
+            "has_key": settings.resolve_api_key() is not None,
+            "sessions": manager.count,
+            "max_sessions": settings.max_sessions,
+        }
+
+    @app.post("/api/sessions")
+    def create_session() -> dict[str, Any]:
+        if settings.resolve_api_key() is None:
+            raise HTTPException(400, "未配置模型 API Key，请检查 .env")
+        try:
+            web_session = manager.create()
+        except Exception as exc:  # 容器起不来要给人话
+            raise HTTPException(503, f"沙箱启动失败：{type(exc).__name__}: {exc}") from exc
+        return {
+            "id": web_session.id,
+            "model": settings.model,
+            "image": settings.image,
+            "timeout_s": settings.cell_timeout_s,
+        }
+
+    @app.delete("/api/sessions/{session_id}")
+    def delete_session(session_id: str) -> dict[str, bool]:
+        return {"ok": manager.drop(session_id)}
+
+    @app.get("/api/sessions/{session_id}/files")
+    def list_files(session_id: str) -> dict[str, Any]:
+        web_session = resolve(session_id)
+        files = [
+            {"name": item.name, "size": item.size_bytes, "size_human": item.size_human}
+            for item in web_session.session.uploads.values()
+        ]
+        return {"files": files, "artifacts": _list_artifacts(web_session, session_id)}
+
+    @app.post("/api/sessions/{session_id}/files")
+    def upload_file(
+        session_id: str,
+        file: Annotated[UploadFile, File()],
+    ) -> dict[str, Any]:
+        web_session = resolve(session_id)
+        name = safe_name(file.filename or "data")
+        suffix = Path(name).suffix.lower()
+        if suffix not in ALLOWED_SUFFIXES:
+            raise HTTPException(400, f"不支持的文件类型 {suffix or '(无扩展名)'}")
+
+        limit = settings.max_upload_mb * 1024 * 1024
+        temp_dir = Path(tempfile.mkdtemp(prefix="upload-", dir=settings.data_dir))
+        target = temp_dir / name
+        size = 0
+        try:
+            with target.open("wb") as writer:
+                while chunk := file.file.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > limit:
+                        raise HTTPException(413, f"文件超过 {settings.max_upload_mb} MB")
+                    writer.write(chunk)
+            with web_session.lock:
+                staged = web_session.session.upload(target)
+        except UploadRejected as exc:
+            raise HTTPException(400, str(exc)) from exc
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+        return {"name": staged.name, "size": staged.size_bytes, "size_human": staged.size_human}
+
+    @app.get("/api/sessions/{session_id}/artifacts/{name:path}")
+    def get_artifact(session_id: str, name: str) -> FileResponse:
+        web_session = resolve(session_id)
+        root = (web_session.session.directory / "artifacts").resolve()
+        target = (root / name).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            raise HTTPException(404, "产物不存在")
+        return FileResponse(target)
+
+    @app.post("/api/sessions/{session_id}/messages")
+    def post_message(session_id: str, payload: MessageIn) -> StreamingResponse:
+        web_session = resolve(session_id)
+        if not web_session.lock.acquire(blocking=False):
+            raise HTTPException(409, "上一条还在处理中，请稍候")
+
+        events: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
+
+        def emit(event: str, data: dict[str, Any]) -> None:
+            events.put((event, data))
+
+        sent: set[str] = set()
+
+        def emit_artifact(name: str, size: int) -> None:
+            """产物事件只发一次：执行中即时推，轮末补发剩余（按 name 去重）。"""
+            if name in sent:
+                return
+            sent.add(name)
+            kind = artifact_kind(name)
+            if kind == "chart":
+                logger.info("图表已就绪 %s（%.1f KB）", name, size / 1024)
+            emit(
+                "artifact",
+                {
+                    "name": name,
+                    "url": f"/api/sessions/{session_id}/artifacts/{quote(name)}",
+                    "size": size,
+                    "kind": kind,
+                },
+            )
+
+        def work() -> None:
+            runtime = web_session.session.runtime
+            preview = payload.content.strip().replace("\n", " ")[:60]
+            logger.info("会话 %s 收到提问：%s", session_id, preview)
+            # 边算边推：图一落盘就能看见，不必等整轮结束
+            runtime.on_artifact = lambda item: emit_artifact(item.name, item.size_bytes)
+            try:
+                outcome = execute_turn(
+                    web_session.session,
+                    web_session.agent,
+                    web_session.history,
+                    payload.content,
+                    callbacks=[ToolStream(emit), TokenStream(emit)],
+                )
+                artifacts_root = web_session.session.directory / "artifacts"
+                for path in outcome.artifacts:
+                    emit_artifact(path.relative_to(artifacts_root).as_posix(), path.stat().st_size)
+                if outcome.error:
+                    logger.error("本轮失败：%s", outcome.error)
+                    emit("error", {"message": outcome.error, "hint": outcome.hint or ""})
+                else:
+                    logger.info(
+                        "本轮完成 · %d 次执行 · %.1fs · 回答 %d 字",
+                        outcome.executions,
+                        outcome.elapsed_s,
+                        len(outcome.answer),
+                    )
+                    emit("message", {"content": outcome.answer})
+                emit("done", {"executions": outcome.executions, "elapsed_s": outcome.elapsed_s})
+            except Exception as exc:
+                logger.exception("本轮异常")
+                emit("error", {"message": f"{type(exc).__name__}: {exc}", "hint": ""})
+            finally:
+                runtime.on_artifact = None
+                web_session.touch()
+                events.put(None)
+                web_session.lock.release()
+
+        def stream() -> Iterator[str]:
+            threading.Thread(target=work, name=f"turn-{session_id}", daemon=True).start()
+            while True:
+                try:
+                    item = events.get(timeout=15)
+                except queue.Empty:
+                    yield ": ping\n\n"  # 心跳：模型思考时别让代理以为连接死了
+                    continue
+                if item is None:
+                    break
+                event, data = item
+                yield f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    if WEB_DIST.exists():
+        app.mount("/", StaticFiles(directory=WEB_DIST, html=True), name="ui")
+    else:
+
+        @app.get("/")
+        def missing_ui() -> HTMLResponse:
+            return HTMLResponse(
+                "<h3>前端尚未构建</h3>"
+                "<pre>cd web\nnpm install\nnpm run build</pre>"
+                "<p>或者开发模式：<code>npm run dev</code>（http://127.0.0.1:5173）</p>"
+            )
+
+    return app
+
+
+def _list_artifacts(web_session: WebSession, session_id: str) -> list[dict[str, Any]]:
+    root = web_session.session.directory / "artifacts"
+    if not root.exists():
+        return []
+    items: list[dict[str, Any]] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root).as_posix()
+        items.append(
+            {
+                "name": relative,
+                "size": path.stat().st_size,
+                "url": f"/api/sessions/{session_id}/artifacts/{quote(relative)}",
+                "kind": artifact_kind(relative),
+            }
+        )
+    return items
+
+
+def _sandbox_containers() -> list[Any]:
+    import docker
+
+    client = docker.from_env()
+    return client.containers.list(all=True, filters={"label": "sandbox-agent=runtime"})
+
+
+def cleanup_containers() -> int:
+    """回收残留沙箱容器（进程被强杀时才会用到）。"""
+    removed = 0
+    for container in _sandbox_containers():
+        try:
+            container.remove(force=True)
+            removed += 1
+        except Exception:  # noqa: BLE001 - 单个失败不影响其余
+            continue
+    return removed
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="sandbox-agent-web", description="sandbox-agent 的 Web 界面")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument(
+        "--log-level",
+        default="info",
+        choices=["debug", "info", "warning", "error"],
+        help="日志级别（默认 info：会话、每次执行、图表都会打一行）",
+    )
+    parser.add_argument(
+        "--log-file",
+        default="workspace/agent.log",
+        help="日志文件路径；传空字符串则只输出到控制台",
+    )
+    parser.add_argument("--access-log", action="store_true", help="额外打印每条 HTTP 请求")
+    parser.add_argument("--cleanup", action="store_true", help="清理残留的沙箱容器后退出")
+    args = parser.parse_args()
+
+    if args.cleanup:
+        count = cleanup_containers()
+        print(f"已清理 {count} 个残留容器")
+        return
+
+    settings = Settings()
+    setup_logging(args.log_level, args.log_file or None, access_log=args.access_log)
+
+    logger.info("Agent 服务启动 → http://%s:%d", args.host, args.port)
+    logger.info("模型 %s @ %s", settings.model, settings.model_base_url or "默认端点")
+    logger.info(
+        "工作目录 %s ｜ 日志 %s",
+        settings.workspace_dir.resolve(),
+        Path(args.log_file).resolve() if args.log_file else "仅控制台",
+    )
+
+    leftover = len(_sandbox_containers()) if _docker_available() else 0
+    if leftover:
+        logger.warning("发现 %d 个残留沙箱容器，可运行 sandbox-agent-web --cleanup 回收", leftover)
+
+    import uvicorn
+
+    uvicorn.run(
+        create_app(settings),
+        host=args.host,
+        port=args.port,
+        log_level=args.log_level,
+        log_config=None,  # 用我们自己的 handler，避免 uvicorn 覆盖格式
+        access_log=args.access_log,
+    )
+
+
+def _docker_available() -> bool:
+    try:
+        import docker
+
+        docker.from_env().ping()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+if __name__ == "__main__":
+    main()

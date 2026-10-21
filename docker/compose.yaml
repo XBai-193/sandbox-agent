@@ -1,0 +1,28 @@
+services:
+  # 只负责构建运行时镜像：docker compose --profile build run --rm runtime
+  runtime:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+    image: sandbox-agent-runtime:py313
+    profiles: ["build"]
+    command: ["python", "-c", "import pandas, IPython; print('runtime ok', pandas.__version__)"]
+
+  # 调试用容器：与 llm-sandbox 运行时使用同一组硬约束，方便手工验证隔离效果
+  # docker compose --profile debug run --rm shell
+  shell:
+    image: sandbox-agent-runtime:py313
+    profiles: ["debug"]
+    command: ["sleep", "infinity"]
+    network_mode: "none"
+    mem_limit: 2g
+    pids_limit: 256
+    cap_drop: ["ALL"]
+    cap_add: ["DAC_OVERRIDE"]
+    security_opt:
+      - "no-new-privileges:true"
+    init: true
+    tmpfs:
+      - /tmp:rw,nosuid,size=128m

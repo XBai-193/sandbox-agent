@@ -1,0 +1,599 @@
+# sandbox-agent
+
+**在可丢弃的 Docker 沙箱里跑模型写的代码，用它完成 Excel/JSON 数据分析，并支持连续追问。**
+
+核心理由只有一句：模型写的代码是不可信输入（可能算错、可能被数据里的内容注入），
+所以**执行必须在容器里，且容器默认断网、丢弃能力、限制资源**；而分析质量靠的是
+"文件清单 + 结构探察 + 必须打印 + 结论可追溯"这套上下文与工具设计，不是靠换更大的模型。
+
+| 能力 | 实现 |
+|---|---|
+| 上传并分析 Excel / CSV / JSON / Parquet | 宿主校验后拷入 `/sandbox/data`，容器内 pandas 读取 |
+| 多轮追问、复用上轮变量 | `InteractiveSandboxSession` 常驻 IPython 内核，一会话一容器 |
+| 安全隔离 | 断网、`cap_drop: ALL`、`no-new-privileges`、内存/PID 上限、非 root 镜像、无宿主挂载 |
+| 异常处理 | 超时/容器失联/内核崩溃分别映射退出码，自动重建并**明确告知状态丢失** |
+| 结果回显 | 结构化文本协议（状态/耗时/stdout/stderr/产物/下一步） |
+| 图表与导出 | 写 `/sandbox/out`，执行后自动回传到 `workspace/<会话>/artifacts/` |
+| Web 界面 | Vue 3 + TypeScript + SSE：**答案逐字流式**、**代码边生成边显示**、**可交互图表**、上传与多轮 |
+| 可观测 | 每次执行落 JSONL 轨迹（代码哈希、耗时、退出码、产物、命中规则） |
+
+---
+
+## 1. 架构
+
+```
+┌──────────────┐
+│  用户 (CLI)  │  /upload  /files  /restart  /trace
+└──────┬───────┘
+       │ 自然语言 + 附件清单
+┌──────▼──────────────────────────────────────────────┐
+│ 编排层  LangChain 1.x  create_agent (LangGraph)      │
+│  · 系统提示词：环境事实 + 工作循环 + 输出规范        │
+│  · 历史按"轮"裁剪，不拆散 tool_calls / ToolMessage   │
+└──────┬──────────────────────────────────────────────┘
+       │ 工具调用（3 个）
+┌──────▼───────────┬──────────────────┬───────────────┐
+│ list_data_files  │ inspect_data_file│ run_python    │
+│ 容器文件清单     │ 宿主 pandas 预览 │ 沙箱执行      │
+└──────┬───────────┴────────┬─────────┴───────┬───────┘
+       │                    │                 │
+       │              data/ 暂存副本     ┌────▼─────────────────────┐
+       │                                │ 沙箱层 SandboxRuntime    │
+       │                                │ llm-sandbox 0.3.46       │
+       │                                │ Docker API（非 CLI）     │
+       │                                └────┬─────────────────────┘
+       │                                     │ 每会话一个容器
+       │                          ┌──────────▼──────────────────────┐
+       │                          │ /sandbox/data  输入（只读使用） │
+       │                          │ /sandbox/work  中间文件         │
+       │                          │ /sandbox/out   交付产物         │
+       │                          └──────────┬──────────────────────┘
+       │                                     │ 执行后扫描并回传
+┌──────▼─────────────────────────────────────▼──────────────────────┐
+│观测层  workspace/<session>/trace.jsonl + artifacts/              │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+分层职责：
+
+| 层 | 文件 | 职责 | 不做什么 |
+|---|---|---|---|
+| 交互 | `cli.py` | REPL、命令、工具调用回显 | 不拼提示词、不碰容器 |
+| 编排 | `agent.py` / `prompts.py` | 模型装配、历史裁剪、规范约束 | 不执行代码 |
+| 工具 | `tools/*.py` | ACI 设计、结果渲染 | 不做安全判定 |
+| 沙箱 | `sandbox/runtime.py` | 容器生命周期、文件搬运、自愈 | 不理解业务 |
+| 策略 | `sandbox/policy.py` | 执行前静态拒绝 | **不是安全边界** |
+| 观测 | `trace.py` | JSONL 轨迹 | 不影响主流程 |
+
+---
+
+## 2. 快速开始
+
+前置：Python 3.13、[uv](https://docs.astral.sh/uv/)、Docker（本机 Docker Desktop 即可）。
+
+```bash
+cd sandbox-agent
+
+# 1) 配置模型（OpenAI 兼容接口）
+cp .env.example .env
+#   编辑 .env：SANDBOX_AGENT_MODEL / SANDBOX_AGENT_MODEL_BASE_URL / SANDBOX_AGENT_MODEL_API_KEY
+#
+#   本机已按自建 vLLM 配好（OpenAI 兼容）：
+#   SANDBOX_AGENT_MODEL=openai:qwen3.8-27b-nvfp4
+#   SANDBOX_AGENT_MODEL_BASE_URL=http://172.16.23.100:8000/v1
+#   SANDBOX_AGENT_MODEL_API_KEY=<vLLM 服务的 key>
+#   要求：服务需启用 tool calling（vLLM 启动参数 --enable-auto-tool-choice
+#   与 --tool-call-parser hermes），否则智能体无法调用工具。
+
+# 2) 安装依赖（生成/复用 uv.lock）
+uv sync
+
+# 3) 构建沙箱镜像（约 716MB，含 pandas/matplotlib/pyarrow；国内默认走清华源）
+#    Windows 用 PowerShell（不要用 bash —— 会落到 WSL，那里没有 docker）
+powershell -ExecutionPolicy Bypass -File .\scripts\build_image.ps1
+#    macOS / Linux / Git Bash：
+#    bash scripts/build_image.sh
+
+# 4) 自检：Docker 端点、镜像、密钥、目录权限
+uv run sandbox-agent --doctor
+
+# 5) 跑起来
+uv run sandbox-agent -f data/samples/sales_2024.xlsx
+
+# 6) Web 界面（可选）
+cd web && npm install && npm run build && cd ..
+uv run sandbox-agent-web            # http://127.0.0.1:8000
+.\scripts\start_agent.ps1           # 同上，带启动信息与日志文件（日常推荐）
+# 开发模式（热更新）：cd web && npm run dev → http://127.0.0.1:5173
+```
+
+进入交互后：
+
+```
+你 › 这份数据里各区域销售额排名如何？6 月有没有异常？
+你 › 只看华南，把月度趋势画成图
+你 › /files
+你 › /exit
+```
+
+一次性提问：
+
+```bash
+uv run sandbox-agent -f data/samples/sales_2024.xlsx \
+  "按区域汇总销售额并说明口径，不要画图"
+```
+
+> **Windows 且项目在 D 盘：先跑一次 `scripts/setup_env.ps1`**
+>
+> ```powershell
+> powershell -ExecutionPolicy Bypass -File .\scripts\setup_env.ps1
+> ```
+>
+> 它会在 C 盘建 venv，并把项目里的 `.venv` 做成指向它的**目录联接（junction）**，
+> 之后 `uv sync` / `uv run` 照常使用，不会再有 `VIRTUAL_ENV ... does not match .venv` 警告。
+>
+> 原因：本机的安全客户端只允许 **C 盘**上的可执行文件访问 Docker 命名管道；
+> 解释器若真在 D 盘，`docker.from_env()` 会报 `(5, 'CreateFile', '拒绝访问')`，
+> 而 `uv run` 默认会在项目目录建 `.venv`（就在 D 盘）。
+>
+> 备选（每次会话都要设）：`$env:UV_PROJECT_ENVIRONMENT="$env:USERPROFILE\.venvs\sandbox-agent"`，
+> 或直接 `uv run --active ...` 使用已激活的环境。
+
+> **Windows 上不要用 `bash` 跑脚本**：PowerShell 里的 `bash` 指向 `C:\Windows\System32\bash.exe`（WSL），
+> 而 Docker Desktop 的 Hyper-V 后端不会把 docker CLI 注入 WSL 发行版（WSL1 更不支持），
+> 于是会报 `The command 'docker' could not be found in this WSL 2 distro`。
+> 用上面的 `.ps1`，或显式调 Git Bash：
+> `"C:\Program Files\Git\bin\bash.exe" scripts/build_image.sh`。
+
+> 样例数据由 `uv run python scripts/make_sample_data.py` 生成，
+> 刻意包含两个工作表、缺失渠道、退货负数与 6 月促销异常，用来验证"先看结构再算"。
+
+---
+
+## 3. 项目结构
+
+```
+sandbox-agent/
+├── pyproject.toml            # 依赖与工具配置（uv 管理）
+├── uv.lock                   # 锁定版本，保证可复现
+├── .python-version           # 3.13.13
+├── .env.example              # 全部可调项
+├── docker/
+│   ├── Dockerfile            # 沙箱运行时镜像（依赖冻结 + 离线）
+│   └── compose.yaml          # build / debug 两个 profile
+├── scripts/
+│   ├── setup_env.ps1         # Windows 一键初始化（C 盘 venv + .venv 联接）
+│   ├── build_image.sh        # 构建 + 自检（macOS/Linux/Git Bash）
+│   ├── build_image.ps1       # 构建 + 自检（Windows 原生，绕开 WSL）
+│   ├── sandbox_shell.sh      # 同规格调试容器
+│   ├── sandbox_shell.ps1     # 同上（Windows）
+│   └── make_sample_data.py   # 生成演示数据
+├── src/sandbox_agent/
+│   ├── cli.py                # REPL / 一次性提问 / doctor
+│   ├── agent.py              # create_agent 装配、历史裁剪
+│   ├── runner.py             # 单轮执行（CLI 与 Web 共用）
+│   ├── errors.py             # 模型异常 → 可执行建议
+│   ├── prompts.py            # 系统提示词（环境事实 + 输出规范）
+│   ├── session.py            # 会话 = 配置 + 容器 + 上传 + 轨迹
+│   ├── ingest.py             # 上传校验（类型/大小/文件名/哈希）
+│   ├── config.py             # pydantic-settings 配置
+│   ├── text.py               # 去 ANSI、按需截断
+│   ├── trace.py              # JSONL 轨迹
+│   ├── server/               # FastAPI + SSE（Web 层）
+│   │   ├── app.py            # 路由、SSE、静态资源
+│   │   └── manager.py        # 会话池与 LRU 淘汰
+│   ├── sandbox/
+│   │   ├── runtime.py        # 容器生命周期、执行、产物、自愈
+│   │   ├── policy.py         # AST 静态审查（advisory）
+│   │   └── docker_env.py     # Docker 端点探测（Windows 适配）
+│   └── tools/
+│       ├── execute.py        # run_python + 结果渲染
+│       └── files.py          # 文件清单 + 结构探察
+├── web/                      # Vue 3 + TypeScript 前端
+│   ├── src/App.vue           # 布局、状态、SSE 事件归并
+│   ├── src/api.ts            # 类型化客户端 + SSE 解析
+│   ├── src/components/       # Sidebar / ChatMessage / ArtifactCard
+│   └── vite.config.ts        # 开发代理 /api → 8000
+├── tests/                    # 43 项：单测 + CLI e2e + HTTP/SSE
+├── evals/                    # 预留：真实模型评估用例
+├── data/                     # 上传文件宿主暂存（含 samples/）
+└── workspace/                # 每会话：trace.jsonl + artifacts/
+```
+
+---
+
+## 4. 依赖说明
+
+**宿主侧（`pyproject.toml`）**
+
+| 依赖 | 版本 | 作用 | 说明 |
+|---|---|---|---|
+| `llm-sandbox[docker]` | ≥0.3.46,<0.4 | 沙箱抽象 + Docker 客户端 | 只用到 `InteractiveSandboxSession` 与文件拷贝 API |
+| `langchain` | ≥1.0,<2.0 | `create_agent`（LangGraph） | 1.x 已移除 `AgentExecutor`，必须用新入口 |
+| `langchain-openai` | ≥1.0,<2.0 | OpenAI 兼容模型 | 换网关只需改 `base_url` |
+| `pandas` / `openpyxl` | 2.2+/3.1+ | 宿主侧文件结构预览 | 不参与正式计算，只做 `inspect_data_file` |
+| `pydantic` / `pydantic-settings` | 2.11+ | 配置校验 | 配置错误在启动时暴露 |
+| `rich` | ≥13.9 | 终端渲染 | 表格、Markdown、状态动画 |
+| `pytest` / `ruff` | dev | 测试与静态检查 | `uv run pytest`、`uv run ruff check` |
+
+**沙箱镜像内（`docker/Dockerfile`）**
+
+| 依赖 | 作用 |
+|---|---|
+| pandas / numpy / pyarrow | 表格与列式数据 |
+| openpyxl / xlsxwriter | 读写 Excel（`.xlsx`），支持多工作表 |
+| matplotlib | 出图（Agg 后端 + 文泉驿中文字体） |
+| scipy | 统计检验、插值 |
+| tabulate | `df.to_markdown()` |
+| ipython | 交互内核（llm-sandbox 的会话状态依赖它） |
+
+镜像里**不装** jupyter、不装 notebook、不装网络库；`PIP_NO_INDEX=1` 让运行期无法从公网装包。
+
+---
+
+## 5. 容器化：配置与启动方式
+
+### 5.1 生命周期（和常见"compose 常驻"不同）
+
+沙箱容器**不是**常驻服务，而是由 `SandboxRuntime` 通过 Docker API 按会话创建：
+
+| 时机 | 动作 |
+|---|---|
+| 启动 CLI | 创建容器 → 建 `/sandbox/{data,work,out}` → 拉起 IPython runner（实测 1.7s） |
+| 每轮提问 | 复用同一容器，**变量保留** |
+| 执行后 | 扫描 `/sandbox/out`，把新文件回传到本机 |
+| `/restart` 或异常 | 销毁重建，并重放已上传文件 |
+| 退出 | `docker stop/remove`，镜像保留（`keep_template=True`，否则每次都要重新拉镜像） |
+
+### 5.2 运行时硬约束
+
+```python
+runtime_configs = {
+    "network_mode": "none",                     # 完全断网：注入的代码无法外传数据
+    "mem_limit": "2g",                          # 内存上限
+    "pids_limit": 256,                          # 限制 fork 炸弹
+    "cap_drop": ["ALL"],                        # 丢弃 CHOWN/NET_RAW/SYS_ADMIN...
+    "cap_add": ["DAC_OVERRIDE"],                # 仅保留绕过文件权限位，见下
+    "security_opt": ["no-new-privileges:true"],  # 阻断 setuid 提权
+    "tmpfs": {"/tmp": "rw,nosuid,size=128m"},   # 临时目录限容
+    "init": True,                               # tini 回收僵尸进程
+}
+```
+
+**为什么必须加回 `DAC_OVERRIDE`**：llm-sandbox 的 Docker 后端把容器用户硬编码为 `root`
+（`docker.py` 里 `"user": "root"`），而镜像里的工作目录属于 uid 1000。丢弃全部 capability 后，
+root 也无法写入这些目录，交互内核会以 `Failed to start interactive runtime` 起不来。
+只加回这一项、其余保持丢弃，与上游官方示例一致；残余风险见 §6。
+
+### 5.3 三种启动方式
+
+```bash
+# A. 智能体内部自动创建（推荐，日常就用这个）
+uv run sandbox-agent
+
+# B. compose：只构建镜像 / 起一个同规格调试容器
+docker compose -f docker/compose.yaml --profile build run --rm runtime
+docker compose -f docker/compose.yaml --profile debug run --rm shell
+
+# C. 手工启动（排查隔离效果）
+powershell -ExecutionPolicy Bypass -File .\scripts\sandbox_shell.ps1   # Windows
+bash scripts/sandbox_shell.sh                                          # macOS / Linux / Git Bash
+```
+
+镜像内目录约定：
+
+| 路径 | 用途 | 谁写 |
+|---|---|---|
+| `/sandbox/data` | 用户上传的原始数据 | 系统拷贝，模型按只读使用 |
+| `/sandbox/work` | 中间文件、缓存 | 模型 |
+| `/sandbox/out` | 交付产物（图、导出表） | 模型，系统回传 |
+| `/sandbox/.interactive` | llm-sandbox 的命令/结果通道 | 运行时 |
+
+### 5.4 与上游 `examples/agent_sdks/langchain_tool.py` 的对应关系
+
+| 上游做法 | 本项目 | 原因 |
+|---|---|---|
+| `SandboxSession(lang="python", keep_template=True, runtime_configs=...)` | `InteractiveSandboxSession`，其余参数一致 | 多轮需要常驻内核；`keep_template` 同样避免重复拉镜像 |
+| `@tool` + `create_agent` + `SandboxError` 捕获 | 相同 | 版本一致（langchain 1.x） |
+| 每次工具调用新建容器 | 会话级容器 + 自动重建 | 上游是单次计算，本项目是连续分析 |
+| 异常只记宿主日志，返回 `sandbox error: environment unavailable` | 同样脱敏，但保留退出码与恢复提示 | 用户需要知道"是超时还是容器挂了" |
+| 未预置镜像依赖 | 自建镜像 + 预创建 `.sandbox-venv` | 断网环境下 `pip install ipython` 必然失败 |
+| `cap_drop: ALL` + `cap_add: DAC_OVERRIDE` | 相同 | 上游已验证的组合 |
+
+---
+
+## 6. 安全模型：四层防线
+
+| 层 | 机制 | 挡住什么 | 局限 |
+|---|---|---|---|
+| 1 意图 | `policy.py` AST 审查 | 联网导入、子进程、越界删除、敏感路径、动态执行告警 | **advisory**：只拒绝明显危险，不防精心构造的绕过 |
+| 2 运行时 | 断网 + 丢 cap + 非 root 镜像 + 资源上限 + 无宿主挂载 + no-new-privileges | 数据外传、提权、宿主机文件访问、资源耗尽 | 容器逃逸类 0day 无法防 |
+| 3 供应链 | 镜像构建期冻结依赖 + 运行期 `PIP_NO_INDEX=1` + 无网络 | 运行时装包、拉二阶段载荷 | 镜像本身需可信构建 |
+| 4 人工 | 产物落盘路径 + JSONL 轨迹 + 敏感操作拒绝说明 | 事后追责、复现、回归 | 需要人看 |
+
+**残余风险（明确承认）**：
+
+| 风险 | 现状 | 缓解建议 |
+|---|---|---|
+| 容器内 root（DAC_OVERRIDE） | llm-sandbox 硬编码 uid 0 | 生产可换 rootless Podman 或 k8s + `runAsNonRoot`，并给 llm-sandbox 提 issue |
+| 数据内容注入（表格里藏指令） | 无法根除 | 断网 + 产物需人工确认；敏感数据先脱敏再上传 |
+| 产物携带敏感信息 | 自动回传不过滤 | 回传目录与告警接入 DLP；必要时关闭自动回传 |
+| 内核/运行时 0day | 无法防 | 及时升级 Docker Engine；高风险场景加 gVisor/Kata |
+| 模型编造数字 | 提示词要求"每个数字必须来自 stdout" | 用轨迹复核；评估集做数值一致性断言 |
+
+---
+
+## 7. 异常处理与结果回显
+
+| 退出码 | 场景 | 自动动作 | 回显给模型的内容 |
+|---|---|---|---|
+| `0` | 成功 | 同步产物 | stdout / stderr / 产物路径 |
+| `1` | 代码异常（traceback） | 无（保留内核状态） | stderr 尾部 + "读 traceback 再改，不要原样重试" |
+| `124` | 超过 `cell_timeout_s` | 发 SIGINT；探活失败则重建 | 超时提示 + 采样/聚合建议 |
+| `125` | 容器失联 / Docker 异常 | 自动重建 + 重放上传文件 | "变量已丢失，请重新读文件" |
+| `126` | 被静态策略拦截 | 不执行 | 命中规则 + 改写建议 |
+
+回显格式（真实输出）：
+
+```
+[执行 #3] 成功 · 412 ms · exit=0
+── stdout ──
+区域
+华东    1289340.0
+华南     903210.0
+...
+── 产物（已回传到本机）──
+- monthly_revenue.png · 38.4 KB → D:\MySpace\sandbox-agent\workspace\20261021-101500-a1b2\artifacts\monthly_revenue.png
+```
+
+设计要点：
+
+- **去 ANSI**：IPython 的彩色 traceback 会污染上下文，进入模型前统一清洗。
+- **截断策略分方向**：stdout 留头部（结果表格），stderr 留尾部（异常类型和最后一行）。
+- **空输出有提示**：成功但没 print 时，明确告诉模型"不打印就等于没算"。
+- **产物逐条列出**：给出本机绝对路径，方便用户直接打开。
+
+---
+
+## 8. 多轮交互
+
+| 机制 | 做法 | 为什么 |
+|---|---|---|
+| 变量保留 | 一个会话一个容器，IPython 内核常驻 | 追问"只看华南"时不必重读文件 |
+| 历史裁剪 | 按"轮"裁剪（`history_turns`，默认 8） | 直接截断消息会拆散 `tool_calls` 与 `ToolMessage`，OpenAI 兼容接口会 400 |
+| 状态丢失显式化 | 容器重建后提示"变量已丢失" | 最隐蔽的错误是模型基于不存在的变量继续推理 |
+| 附件清单 | 每轮用户消息前附"已上传文件" | 模型不必猜文件名，少一次往返 |
+
+CLI 命令：`/upload` `/files` `/stats` `/trace` `/clear` `/restart` `/help` `/exit`。
+
+---
+
+## 9. 验证
+
+```bash
+uv run pytest -q -m "not sandbox"   # 39 个单测，约 3s
+uv run pytest -q -m sandbox         # 4 个真实容器 e2e，约 14s
+uv run ruff check src tests scripts
+```
+
+e2e 用**脚本模型**（`tests/scripted_model.py`）替代真实 LLM，确定性验证：
+
+1. 上传 → 校验字节数 → 容器内可见；
+2. `list_data_files` / `inspect_data_file` 能读出工作表与列；
+3. 第一次执行算出区域排名；
+4. 第二次执行**不重读文件**，直接用上一轮的 `df` 画图（验证内核状态）；
+5. 图表回传到 `workspace/<sid>/artifacts/`；
+6. 最终回答被正确提取，轨迹里留下 `exec` 与产物记录。
+
+> 为什么用脚本模型：真实模型输出不稳定、要花钱、可能额度不足。脚本模型把"模型能力"和
+> "harness 正确性"分开测——前者靠评估集，后者必须确定性。
+
+**真实模型实测**（本机 vLLM + `qwen3.8-27b-nvfp4`，OpenAI 兼容接口）：
+
+| 场景 | 结果 |
+|---|---|
+| 单轮：区域排名 + 柱状图 + 口径 | 3 次执行、16.3s；数字与源数据逐项一致（`销售额` 与 `销量×单价` 差异 0） |
+| 多轮：先算全年，再"只看华南画图" | 第二轮 1 次执行，直接复用上轮 `df`，没有重读文件 |
+| 产物回显 | 图表 30.8 KB，回显本机绝对路径 |
+| 数据质量 | 模型主动核对 `销售额 = 销量×单价`，并报告「渠道」缺失 6 条且说明不影响结论 |
+
+---
+
+## 10. 故障排查
+
+| 症状 | 原因 | 处理 |
+|---|---|---|
+| `The command 'docker' could not be found in this WSL 2 distro` | PowerShell 里的 `bash` 指向 WSL，而 Docker Desktop 的 Hyper-V 后端不会把 docker CLI 注入 WSL 发行版（WSL1 更不支持） | 改用 `powershell -ExecutionPolicy Bypass -File .\scripts\build_image.ps1`；或显式用 Git Bash：`"C:\Program Files\Git\bin\bash.exe" scripts/build_image.sh` |
+| `wsl: 不支持镜像网络模式…正在回退到 NAT` | WSL 自身提示：`.wslconfig` 里配了 `networkingMode=mirrored`，Windows 10 19045 不支持 | 与本项目无关，可忽略；想消除就删掉 `.wslconfig` 里该项 |
+| `Error while fetching server API version: (5, 'CreateFile', '拒绝访问')` | docker-py 不读 CLI context，默认管道不存在 | 代码已自动探测 `dockerDesktopLinuxEngine`；仍失败见下一行 |
+| 同一错误，且 Python 装在 D 盘 | 安全客户端限制 D 盘可执行文件访问 Docker 命名管道 | 跑 `scripts/setup_env.ps1`（C 盘建 venv + `.venv` 目录联接）；或 `uv run --active` |
+| `warning: VIRTUAL_ENV ... does not match the project environment path .venv` | `uv run` 没被授权使用当前激活的 C 盘环境，会改用 D 盘 `.venv` | 同上；或加 `--active`；或设 `UV_PROJECT_ENVIRONMENT` |
+| `docker build` 拉不到 `python:3.13-slim` | Docker Hub 不可达 | 先从镜像站拉取再打标签，或配 registry mirror |
+| `Failed to install interactive dependencies` | 镜像里没有 llm-sandbox 期望的 `.sandbox-venv` | 用本项目 Dockerfile 重建（已预创建 `--system-site-packages` 的 venv） |
+| `Failed to start interactive runtime` | 容器内无法写 `/sandbox` | 检查 `cap_add: DAC_OVERRIDE` 是否被删掉 |
+| `uv sync` 报 `failed to remove ... sandbox-agent.exe`（os error 32） | 另一个终端里的 `sandbox-agent` 正在运行，占用入口脚本 | 关闭那个会话后重试；急着跑可加 `uv run --no-sync ...` |
+| 容器数量莫名变多 | 服务被强杀，没走优雅关闭 | `uv run sandbox-agent-web --cleanup` 回收带 `sandbox-agent=runtime` 标签的容器 |
+| `pip install` 失败 / 想加库 | 镜像设置了 `PIP_NO_INDEX=1` | 改 Dockerfile 重建；不要在运行期装包 |
+| `402 insufficient balance` | 模型账户余额不足 | 换 key 或换网关 |
+| 图表被拒：`series[0].data：单系列最多 500 点` | spec 超限 | 按 `run_python` 回显里的建议先聚合，或改用 matplotlib 出 PNG |
+| 前端图表空白 / 一直"加载图表…" | `.chart.json` 拉取或解析失败 | 打开浏览器 Network 看该 URL 是否 200；点卡片右下"JSON"下载核对 |
+| `npm run build` 报 esbuild `Access is denied` | 安全客户端占用系统临时目录 | `TEMP=<项目>/web/.build-tmp TMP=<同上> npm run build` |
+| `400 ... maximum context length is 262144 ... you requested 262144 output tokens` | 把 `SANDBOX_AGENT_MAX_TOKENS` 当成了上下文长度，输出预算占满上下文，输入预算变 0 | 调回 `4096`（单次回复上限，不是上下文长度）；启动时已对 >32768 的值直接拒绝 |
+| 容器启动慢于 30s | 首次拉镜像 | `keep_template=True` 已避免；确认镜像已本地构建 |
+
+---
+
+## 11. 扩展点
+
+| 想做的事 | 改哪里 | 备注 |
+|---|---|---|
+| 换 Podman / k8s | `runtime._start_unlocked` 的 `backend=` | k8s 需要 `pod_manifest`，且不支持 `runtime_configs` |
+| 加工具（SQL、受限 HTTP 查询） | `tools/` 新建 `@tool`，在 `build_tools` 注册 | 工具描述按"何时用/何时不用/环境事实/约定"写 |
+| 服务化 | 复用 `Session` + `run_turn`，一对话一 `Session` | 需加容器池（llm-sandbox 有 `PoolConfig`） |
+| 换模型 | `.env` 的 `SANDBOX_AGENT_MODEL` | 任何 OpenAI 兼容网关均可 |
+| 出图交互 | `matplotlib` 已装，写 `/sandbox/out` 即回传 | 不要在容器里起 GUI |
+
+---
+
+## 12. 已知限制
+
+- **单进程单会话**：未做并发容器池；多用户服务化需要再加一层会话管理与配额。
+- **历史裁剪不摘要**：超长对话直接丢早期轮次，不做 LLM 摘要（沙箱状态还在，可重算）。
+- **静态审查是 advisory**：只做"明显危险"的早期拒绝，安全边界仍在容器。
+- **未做 PII 脱敏**：只靠提示词约束"不输出明细"，没有强制过滤。
+- **Windows 路径限制**：见 §10，本机需要把 venv 放在 C 盘。
+- **不承诺 100% 正确**：分析结论的可靠性取决于数据质量与模型能力，请用轨迹复核关键数字。
+
+---
+
+## 13. Web 界面（Vue 3 + TypeScript）
+
+```bash
+uv run sandbox-agent-web            # 生产：FastAPI 同时托管 API 与 web/dist
+cd web && npm run dev               # 开发：Vite 5173，/api 代理到 8000
+
+# 进程被强杀（而非 Ctrl+C）时，沙箱容器会残留；用这个回收
+uv run sandbox-agent-web --cleanup
+```
+
+### 13.1 功能与实现
+
+| 功能 | 实现 |
+|---|---|
+| 会话 | `POST /api/sessions` 建会话即建容器；最多 3 个，超出按最近使用淘汰（执行中的不打断） |
+| 上传 | multipart 流式落盘 + 50 MB 上限 + 扩展名白名单，再拷进 `/sandbox/data` 并校验字节数 |
+| 多轮对话 | `POST /messages` 返回 SSE：`tool_start` → `tool_end` → `artifact` → `message` → `done` |
+| 执行轨迹 | 工具调用实时推给前端；`run_python` 连同**将要执行的代码**一起下发，等宽字体 + 轻量语法高亮，超过 12 行可展开 |
+| 流式输出 | `streaming=True`：答案逐 token 追加；工具参数以"生成代码"块边生成边显示（实测首个代码片段比首个答案 token 早 2.7s） |
+| 产物 | `GET /artifacts/{name}` 直接服务本机文件，前端内联预览图片 + 下载 |
+| 关闭标签页 | `keepalive` DELETE 回收容器，避免容器泄漏 |
+
+接口一览：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/health` | 模型、密钥、会话数 |
+| POST | `/api/sessions` | 新建会话（启动容器，约 2s） |
+| DELETE | `/api/sessions/{id}` | 关闭会话并销毁容器 |
+| GET | `/api/sessions/{id}/files` | 已上传文件 + 产物清单 |
+| POST | `/api/sessions/{id}/files` | 上传文件 |
+| POST | `/api/sessions/{id}/messages` | 提问（SSE 流） |
+| GET | `/api/sessions/{id}/artifacts/{name}` | 下载/预览产物 |
+
+### 13.2 为什么这样设计
+
+- **SSE 而不是 WebSocket**：这里只有服务端单向推送，SSE 走普通 HTTP、穿透代理、断线可重连，运维成本最低。
+- **代码随 `tool_start` 一起下发**：模型写的代码是审计对象，用户要能看见"到底跑了什么"。LangChain 在执行前
+  就已拿到完整参数，所以不存在"边生成边执行"，前端拿到即渲染，用"运行中/成功/失败"三态标注。
+- **事件带 `run_id`**：模型会并行发起多个工具调用（如同时列文件与看结构），按 `run_id` 匹配才不会串位。
+- **流式用"整段前缀"而不是增量**：工具参数在生成时是不完整 JSON（`{"code": "import pandas`），
+  服务端每次把 `code` 字段解码出的**当前完整内容**发下去，前端幂等覆盖。增量拼接一旦丢包或乱序就永久错位，
+  而这种"前缀重发"最多浪费几 KB 流量。
+- **最终消息兜底**：流式内容可能与权威结果有细微差异（旁白、截断），`message` 事件到达时整体覆盖；
+  工具调用开始时会清空正文，避免"我先看看数据"这类过程旁白在收尾时突然消失。
+- **POST + fetch 流而不是 EventSource**：提问要带 JSON body，EventSource 只支持 GET；前端用 `ReadableStream` 手写 30 行解析。
+- **15 秒心跳**：模型思考可能超过 60s，中间没有事件时发 `: ping` 注释帧，避免代理掐断连接。
+- **同会话一把锁**：重复提交直接 409，而不是排队——排队会让用户以为卡死。
+- **前端不做乐观渲染**：回答完全来自服务端事件，避免"界面显示了但后端失败了"的假象。
+
+### 13.3 前端结构
+
+```
+web/src/
+├── App.vue              # 布局、会话状态、SSE 事件归并、滚动跟随
+├── api.ts               # 类型化请求 + SSE 解析
+├── types.ts             # 与后端事件一一对应的类型
+├── components/
+│   ├── Sidebar.vue      # 上传、文件清单、新建会话
+│   ├── ChatMessage.vue  # Markdown、工具时间线、错误提示
+│   └── ArtifactCard.vue # 图表预览与下载
+└── styles.css           # 设计变量与组件样式（无 UI 框架依赖）
+```
+
+零 UI 框架依赖，运行时只有 `vue` + `marked` + `dompurify`（打包后 gzip 约 57 KB）。
+
+### 13.4 启动与日志
+
+| 命令 | 行为 |
+|---|---|
+| `.\scripts\start_agent.ps1` | 一键启动：端口 8000，控制台实时日志 + `workspace/agent.log` |
+| `.\scripts\start_agent.ps1 -Port 8011 -LogLevel debug -AccessLog` | 换端口、看调试日志、连 HTTP 请求也打印 |
+| `.\scripts\start_agent.ps1 -NoLogFile` | 只输出到控制台 |
+| `uv run sandbox-agent-web` | 等价的手工命令（默认也写日志文件） |
+
+日志长这样（一行一件事，不含模型 token，不会刷屏）：
+
+```
+16:52:32 INFO  server.app    | Agent 服务启动 → http://127.0.0.1:8000
+16:52:32 INFO  server.app    | 模型 openai:qwen3.8-27b-nvfp4 @ http://172.16.23.100:8000/v1
+16:52:50 INFO  sandbox.runtime | 沙箱会话已启动（sandbox-agent-runtime:py313，1707 ms）
+16:52:52 INFO  server.manager | 会话 20261021-165248-a69d 已就绪（容器启动 3.1s，当前 1/3）
+16:53:10 INFO  server.app    | 会话 20261021-165248-a69d 收到提问：各区域销售额排名
+16:53:12 INFO  server.app    | 调用工具 run_python · 按区域汇总并出图
+16:53:13 INFO  sandbox.runtime | 执行 #1 成功 · 812 ms · 421 字符 · 产物 1
+16:53:14 INFO  server.app    | 图表已就绪 region_trend.chart.json（12.4 KB）
+16:53:20 INFO  server.app    | 本轮完成 · 1 次执行 · 9.8s · 回答 486 字
+```
+
+- 文件按 **5 MB × 3 份**轮转，长期挂着不会写满磁盘；`--log-file ""` 可关闭。
+- 另开一个窗口跟踪：`Get-Content workspace\agent.log -Wait`（等价 `tail -f`）。
+- `--log-level debug` 会把 LangChain 内部日志也放出来排查模型问题；默认把 httpx/docker/langchain 的 INFO 压到 WARNING。
+
+
+---
+
+## 14. 交互图表（ECharts）
+
+常规图表不再出 PNG：模型把**聚合后的数据**写成受限 spec，宿主校验后补全为 ECharts option，前端渲染成可交互图。
+
+### 14.1 链路
+
+```
+沙箱 /sandbox/out/x.chart.json（spec）
+  → _sync_artifacts 校验（字段白名单 / 限额 / 安全）
+  → 覆写为最终 option（主题、图例、dataZoom、aria）
+  → SSE artifact {kind: "chart"} —— 工具执行时即时推送，不等整轮结束
+  → 前端 ChartCard 异步加载 echarts → setOption
+```
+
+### 14.2 spec 字段（多写一个就拒）
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `schema` | 是 | 固定 `1` |
+| `title` / `subtitle` | 是 / 否 | ≤80 字符；subtitle 放口径与单位 |
+| `xAxis` | 除饼图外必填 | `{type: category\|value, name, data}`，`data` ≤500 |
+| `yAxis` | 否 | `{name}`，单轴 |
+| `series[]` | 是 | `type` ∈ `line/bar/scatter/pie`；饼图 `data` 为 `[{name, value}]` |
+| `source` | 是 | 数据出处，如 `sales_2024.xlsx · n=288` |
+
+限额：系列 ≤8、单系列 ≤500 点、合计 ≤2000 点、饼图 ≤30 片、单文件 ≤256KB、单次执行 ≤4 张。
+数字里的 `NaN/Inf` 自动转 `null`（JSON 不允许非有限数）。
+
+### 14.3 什么时候仍用 matplotlib
+
+箱线图、热力图、多子图、3D、带回归/置信区间的统计图，或点数超限、需要像素级排版时——
+提示词里写清了分界，模型会直接存 `/sandbox/out/*.png`。
+
+### 14.4 安全
+
+| 风险 | 处理 |
+|---|---|
+| `formatter` / `itemStyle` 等任意字段 | 字段白名单，直接拒绝 |
+| `image://` `http(s)://` `javascript:` | 字符串前缀黑名单 |
+| 图表里夹带身份证 / 手机号 | 正则命中即拒（数据会原样到浏览器） |
+| 超大 payload | 点数、文件大小、图表数量三重限额 |
+
+### 14.5 前端体积
+
+| 产物 | 原始 | gzip |
+|---|---|---|
+| 主包 | 155 KB | 57 KB |
+| echarts（异步，仅在真的看图时下载） | 564 KB | 189 KB |
+
+echarts 用静态具名导入 + `defineAsyncComponent` 保持可 tree-shaking；若改成 `import('echarts/charts')`
+这样的命名空间导入，体积会涨到 335 KB gzip。
+
+---
+
+设计决策的取舍与被否决方案见 [`docs/adr.md`](docs/adr.md)。

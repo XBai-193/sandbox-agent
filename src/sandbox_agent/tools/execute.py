@@ -1,0 +1,123 @@
+"""执行工具：把模型写的代码送进沙箱，并把结果整理成模型能读懂的回显。
+
+工具描述（ACI）按"何时用 / 何时不用 / 环境事实 / 约定"四段写：
+模型看不到容器内部，接口描述就是它的全部世界模型。
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Annotated
+
+from langchain_core.tools import tool
+
+from ..sandbox.runtime import ExecResult, SandboxRuntime
+from ..text import strip_ansi, truncate
+
+if TYPE_CHECKING:
+    from ..config import Settings
+
+EXEC_DESCRIPTION = """\
+在隔离的 Docker 沙箱中执行 Python 代码，返回 stdout / stderr / 产物文件。数据计算、清洗、\
+聚合、建模、绘图都必须走这里，不要心算或编造数字。
+
+何时使用：
+- 需要读取 /sandbox/data 下的数据文件做统计、清洗、透视、建模、画图时；
+- 需要精确计算（求和、占比、同比、分位数、相关性）时。
+
+何时不要使用：纯概念解释、无需计算的文字组织。
+
+环境事实（已固定，不要试图改变）：
+- Python 3.13；已装 pandas、numpy、openpyxl、xlsxwriter、matplotlib、pyarrow、scipy、tabulate。
+- 工作目录 /sandbox；输入数据在 /sandbox/data；中间文件写 /sandbox/work；
+  需要交付给用户的文件（图表、导出表）必须写到 /sandbox/out，系统会自动回传到本机。
+- 容器完全断网、禁止 pip 安装、禁止子进程与系统命令。
+- 单次执行超时 90 秒；**变量在同一会话多轮之间保留**，可以直接用上一轮定义的 df。
+
+约定：
+1. 必须用 print() 输出关键结果——不打印就等于没算。
+2. 大表先探路：df.shape / df.dtypes / df.head()，再决定聚合方式，避免超时。
+3. 出错后读 traceback 定位最后一行，改完再跑；不要原样重试同一段代码。
+4. 常规图表优先写成 `/sandbox/out/xxx.chart.json`（受限 ECharts spec，前端渲染成交互图，\
+   字段与限额见系统提示）；只有箱线图/热力图/多子图/3D 或点数超限时才用 matplotlib 存 PNG。
+"""
+
+
+def render_result(result: ExecResult, max_chars: int) -> str:
+    """把执行结果渲染成稳定的文本协议，模型和人都能读。"""
+    if result.blocked:
+        return result.stderr.strip()
+
+    status = {
+        0: "成功",
+        124: "超时",
+        125: "沙箱不可用",
+        126: "被安全策略拦截",
+    }.get(result.exit_code, f"失败(exit={result.exit_code})")
+    header = f"[执行 #{result.exec_id}] {status} · {result.duration_ms} ms · exit={result.exit_code}"
+
+    parts: list[str] = [header]
+
+    stdout = strip_ansi(result.stdout)
+    stderr = strip_ansi(result.stderr)
+
+    if stdout.strip():
+        body, omitted = truncate(stdout.rstrip(), max_chars, keep="head")
+        parts.append("── stdout ──")
+        parts.append(body)
+        if omitted:
+            parts.append(f"（stdout 已截断，省略 {omitted} 字符）")
+    elif result.exit_code == 0:
+        parts.append("── stdout ──")
+        parts.append("（无输出）如需查看结果，请显式 print()；存储型结果可写入 /sandbox/out。")
+
+    if stderr.strip():
+        # traceback 的关键信息在末尾，保留尾部
+        body, omitted = truncate(stderr.rstrip(), max_chars // 2, keep="tail")
+        parts.append("── stderr ──")
+        parts.append(body)
+        if omitted:
+            parts.append(f"（stderr 已截断，省略 {omitted} 字符）")
+
+    if result.artifacts:
+        parts.append("── 产物（已回传到本机）──")
+        for artifact in result.artifacts:
+            size_kb = artifact.size_bytes / 1024
+            label = "交互图表" if artifact.kind == "chart" else "文件"
+            parts.append(f"- [{label}] {artifact.name} · {size_kb:.1f} KB → {artifact.local_path}")
+
+    if result.charts:
+        parts.append("── 交互图表（前端已可渲染）──")
+        for chart in result.charts:
+            parts.append(f"- {chart.title} · {chart.points} 个数据点")
+
+    if result.chart_errors:
+        parts.append("── 图表被拒（按提示改完再写一次）──")
+        for error in result.chart_errors:
+            parts.append(f"- {error}")
+
+    if result.note:
+        parts.append(f"── 说明 ──\n{result.note}")
+
+    if result.recovered:
+        parts.append("── 注意 ──\n容器曾异常并已重建，之前的 Python 变量已丢失；请重新读取数据文件，不要假设旧变量仍存在。")
+
+    if result.findings:
+        rules = ", ".join(sorted({f.rule for f in result.findings}))
+        parts.append(f"（静态审查提示：{rules}；仅提示，不影响执行）")
+
+    if result.exit_code != 0 and not result.timed_out:
+        parts.append("── 下一步 ──\n读上面的 traceback，定位到具体行后修改；若同一错误已出现两次，换一种实现思路。")
+
+    return "\n".join(parts)
+
+
+def build_execute_tool(runtime: SandboxRuntime, settings: Settings):
+    @tool("run_python", description=EXEC_DESCRIPTION)
+    def run_python(
+        code: Annotated[str, "要执行的完整 Python 代码，必须包含 print 语句"],
+        purpose: Annotated[str, "一句话说明这段代码要回答什么问题，便于审计"] = "",
+    ) -> str:
+        result = runtime.execute(code, purpose=purpose)
+        return render_result(result, settings.max_output_chars)
+
+    return run_python
