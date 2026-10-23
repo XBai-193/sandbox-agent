@@ -501,6 +501,37 @@ button {
   font-size: 10.5px;
 }
 
+/* 调用工具前模型说的话：单独留一栏，避免被下一次调用覆盖 */
+.tool-narration {
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  margin: 2px 0 3px 14px;
+  padding-left: 9px;
+  border-left: 2px solid var(--border);
+}
+
+/* 工具返回的完整文本（SQL 表格、代码 stdout） */
+.tool-output .code-head {
+  color: var(--muted-2);
+}
+
+.tool-output pre {
+  max-height: 340px;
+  overflow: auto;
+}
+
+.tool-output code.plain,
+.code code.plain {
+  white-space: pre;
+}
+
+.code pre code.plain {
+  color: #c8d3e2;
+}
+
 .tok-kw {
   color: #c792ea;
 }
@@ -612,12 +643,32 @@ button {
   color: var(--accent);
 }
 
+/* 正文内联的图：贴着它说明的那段结论 */
+.md-artifact {
+  display: flex;
+  margin: 10px 0;
+}
+
+.md-missing {
+  margin: 8px 0;
+  font-size: 11.5px;
+  color: var(--muted-2);
+}
+
 /* 产物 */
 .artifacts {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
   margin-top: 12px;
+}
+
+/* 步骤内产物：与上方代码块同宽起排，间距比消息级产物紧一点 */
+.step-artifacts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 8px;
 }
 
 .artifact {

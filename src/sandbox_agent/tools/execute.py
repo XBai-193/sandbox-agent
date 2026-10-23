@@ -31,6 +31,8 @@ EXEC_DESCRIPTION = """\
 - 工作目录 /sandbox；输入数据在 /sandbox/data；中间文件写 /sandbox/work；
   需要交付给用户的文件（图表、导出表）必须写到 /sandbox/out，系统会自动回传到本机。
 - 容器完全断网、禁止 pip 安装、禁止子进程与系统命令。
+- **容器内没有数据库客户端**：库里的数据必须先用 `ch_export_query` 导出成 parquet 到 /sandbox/data，
+  再用 pandas 读；不要在代码里 import 任何数据库驱动。
 - 单次执行超时 90 秒；**变量在同一会话多轮之间保留**，可以直接用上一轮定义的 df。
 
 约定：
@@ -83,7 +85,16 @@ def render_result(result: ExecResult, max_chars: int) -> str:
         for artifact in result.artifacts:
             size_kb = artifact.size_bytes / 1024
             label = "交互图表" if artifact.kind == "chart" else "文件"
-            parts.append(f"- [{label}] {artifact.name} · {size_kb:.1f} KB → {artifact.local_path}")
+            # 直接把正文引用写法给出来：模型不必记住占位符语法，照抄即可，
+            # 图才会落在它对应的那段结论后面，而不是被堆到回答末尾。
+            cite = (
+                f"（正文引用：[[chart:{artifact.name}]]）"
+                if artifact.kind in {"chart", "image"}
+                else ""
+            )
+            parts.append(
+                f"- [{label}] {artifact.name} · {size_kb:.1f} KB → {artifact.local_path}{cite}"
+            )
 
     if result.charts:
         parts.append("── 交互图表（前端已可渲染）──")

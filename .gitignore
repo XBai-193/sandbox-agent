@@ -25,6 +25,9 @@ web/dist/
 web/.build-tmp/
 web/*.local
 
+# 本地项目数据（记忆、缓存、会话产物）
+.workbuddy/
+
 # 编辑器
 .idea/
 .vscode/

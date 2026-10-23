@@ -60,6 +60,19 @@ class StreamingScriptedModel(ScriptedChatModel):
             return result
 
         message = result.generations[0].message
+
+        # 真实模型（vLLM / OpenAI）在 tool call 之前会先把正文吐完，
+        # 再逐段吐工具参数。假模型必须复刻这个顺序，否则"调用工具前的旁白"
+        # 这条路径永远测不到。
+        text = str(message.content or "")
+        if text:
+            for start in range(0, len(text), self.chunk_size):
+                piece = text[start : start + self.chunk_size]
+                run_manager.on_llm_new_token(
+                    piece,
+                    chunk=ChatGenerationChunk(message=AIMessageChunk(content=piece)),
+                )
+
         if getattr(message, "tool_calls", None):
             for index, call in enumerate(message.tool_calls):
                 payload = json.dumps(call["args"], ensure_ascii=False)
@@ -81,12 +94,4 @@ class StreamingScriptedModel(ScriptedChatModel):
                             )
                         ),
                     )
-        elif message.content:
-            text = str(message.content)
-            for start in range(0, len(text), self.chunk_size):
-                piece = text[start : start + self.chunk_size]
-                run_manager.on_llm_new_token(
-                    piece,
-                    chunk=ChatGenerationChunk(message=AIMessageChunk(content=piece)),
-                )
         return result

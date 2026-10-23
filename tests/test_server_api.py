@@ -140,6 +140,12 @@ def test_streaming_emits_tokens_and_code(settings: Settings, docker_ready: None)
     tokens = "".join(data["text"] for name, data in events if name == "token")
     assert "已完成计算" in tokens
 
+    # 工具返回的完整输出必须送到前端，否则用户只能看到一行 summary，
+    # 表格/报错都看不见，也回溯不了上一次调用的结果。
+    ends = [data for name, data in events if name == "tool_end"]
+    assert ends and ends[0].get("output"), "tool_end 缺少 output 字段"
+    assert "── stdout ──" in ends[0]["output"]
+
     codes = [data["code"] for name, data in events if name == "code"]
     assert codes, "没有收到代码增量事件"
     assert codes[-1].startswith("import pandas as pd")
@@ -259,3 +265,28 @@ def test_artifact_is_served(settings: Settings, docker_ready: None) -> None:
         fetched = client.get(artifact["url"])
         assert fetched.status_code == 200
         assert fetched.text == "hello"
+
+
+def test_html_artifact_is_forced_to_download(client: TestClient, settings: Settings) -> None:
+    """产物里的 HTML 是模型/脚本写的，同源按 text/html 下发等于给了它一段可执行脚本。"""
+    session_id = client.post("/api/sessions").json()["id"]
+    artifacts = settings.workspace_dir / session_id / "artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    (artifacts / "report.html").write_text("<script>alert(1)</script>", encoding="utf-8")
+
+    response = client.get(f"/api/sessions/{session_id}/artifacts/report.html")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/octet-stream")
+    assert "attachment" in response.headers["content-disposition"]
+    assert response.headers["x-content-type-options"] == "nosniff"
+
+
+def test_non_html_artifact_keeps_inline_type(client: TestClient, settings: Settings) -> None:
+    session_id = client.post("/api/sessions").json()["id"]
+    artifacts = settings.workspace_dir / session_id / "artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    (artifacts / "table.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+
+    response = client.get(f"/api/sessions/{session_id}/artifacts/table.csv")
+    assert response.status_code == 200
+    assert "attachment" not in response.headers.get("content-disposition", "")

@@ -34,15 +34,20 @@ from llm_sandbox.exceptions import ContainerError, SandboxError, SandboxTimeoutE
 
 from ..charts import ChartMeta, ChartSpecError, load_chart
 from ..config import Settings
+from ..ingest import StagedFile
 from ..trace import Tracer
 from .docker_env import ensure_docker_endpoint
+from .kernel import open_clean_session
 from .policy import Finding, scan_code
+from .pool import Lease, LeasePool, LeaseTimeout, PoolUnavailable, runtime_configs
 
 logger = logging.getLogger(__name__)
 
 DATA_DIR = "/sandbox/data"
 WORK_DIR = "/sandbox/work"
 OUT_DIR = "/sandbox/out"
+# 技能脚本单独放一处：它不是用户数据，换租后要按宿主版本整棵覆盖回容器
+SKILLS_DIR = "/sandbox/skills"
 
 # 退出码语义（与 shell 惯例对齐，便于模型理解）
 EXIT_OK = 0
@@ -127,17 +132,37 @@ def _redact(message: str, limit: int = 300) -> str:
 
 
 class SandboxRuntime:
-    """持有单个 Docker 沙箱会话。非线程安全的部分已用锁串行化。"""
+    """持有单个会话的沙箱租约。非线程安全的部分已用锁串行化。
 
-    def __init__(self, settings: Settings, workspace_dir: Path, tracer: Tracer) -> None:
+    ``pool=None`` 时是"自己拥有容器"的旧模式（CLI 走这条），生命周期与以前一致；
+    传入 ``LeasePool`` 时容器从池里租，``close()`` 只归还、不销毁。
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        workspace_dir: Path,
+        tracer: Tracer,
+        *,
+        pool: LeasePool | None = None,
+    ) -> None:
         self._settings = settings
         self._workspace = workspace_dir
         self._artifacts_dir = workspace_dir / "artifacts"
         self._tracer = tracer
+        self._pool = pool
+        self._lease: Lease | None = None
+        self._session_id = workspace_dir.name
+        self._upload_source: dict[str, StagedFile] | None = None
+        # 第一次租借不算"变量丢失"，之后每次换代都要告诉模型
+        self._ever_leased = False
+        self._lease_rotated = False
 
         self._lock = threading.RLock()
         self._session: InteractiveSandboxSession | None = None
         self._uploaded: dict[str, Path] = {}
+        # 容器内的技能文件副本：remote → (size, mtime)。值变了才重拷，也是"被篡改"的判据
+        self._skill_files: dict[str, tuple[int, float]] = {}
         self._seen_artifacts: dict[str, tuple[int, float]] = {}
         self._exec_seq = 0
         self._hard_failures = 0
@@ -149,28 +174,77 @@ class SandboxRuntime:
 
     # ------------------------------------------------------------------ 生命周期
     def _runtime_configs(self) -> dict[str, Any]:
-        """交给 Docker SDK 的硬约束。这里是真正的隔离边界，不要随便放宽。
+        """交给 Docker SDK 的硬约束。与池容器使用同一份定义，避免两处漂移。"""
+        return runtime_configs(self._settings)
 
-        关于 ``DAC_OVERRIDE``：llm-sandbox 的 Docker 后端把容器用户硬编码为 root
-        （见其 ``docker.py`` 的 ``"user": "root"``），而镜像里的工作目录属于 uid 1000。
-        丢弃全部 capability 后，root 也无法写入这些目录，交互式内核直接起不来。
-        因此只加回 ``DAC_OVERRIDE`` 一项，其余能力仍全部丢弃——这与上游官方示例一致。
-        """
-        return {
-            "network_mode": self._settings.network_mode,
-            "mem_limit": self._settings.mem_limit,
-            "pids_limit": self._settings.pids_limit,
-            "cap_drop": ["ALL"],  # 丢弃 CHOWN/NET_RAW/SYS_ADMIN 等全部能力
-            "cap_add": ["DAC_OVERRIDE"],  # 仅保留"绕过文件权限位"，见上方说明
-            "security_opt": ["no-new-privileges:true"],  # 阻断 setuid 提权
-            "tmpfs": {"/tmp": "rw,nosuid,size=128m"},  # 临时目录限容，防止写满磁盘
-            "init": True,  # 由 tini 回收僵尸进程
-            # 打标签：进程被强杀时容器会残留，靠它定位与回收
-            "labels": {"sandbox-agent": "runtime"},
-        }
+    def bind_upload_source(self, uploads: dict[str, StagedFile]) -> None:
+        """绑定会话的上传清单（唯一事实源），租到容器后据此全量重放。"""
+        self._upload_source = uploads
+
+    @property
+    def attached(self) -> bool:
+        return self._session is not None
+
+    def ensure_attached(
+        self,
+        *,
+        timeout_s: float | None = None,
+        on_wait: Callable[[Any], None] | None = None,
+    ) -> None:
+        with self._lock:
+            if self._session is not None:
+                return
+            if self._pool is None:
+                self._start_unlocked()
+                return
+            self._attach_unlocked(timeout_s=timeout_s, on_wait=on_wait)
+
+    def _attach_unlocked(
+        self,
+        *,
+        timeout_s: float | None = None,
+        on_wait: Callable[[Any], None] | None = None,
+    ) -> None:
+        """从池里租一个容器，挂上干净内核，并重放已登记的文件。"""
+        assert self._pool is not None
+        started = time.perf_counter()
+        try:
+            lease = self._pool.acquire(self._session_id, timeout_s=timeout_s, on_wait=on_wait)
+        except LeaseTimeout:
+            raise  # 排队超时要让上层区分"池满"与"池坏了"
+        except PoolUnavailable as exc:
+            raise SandboxUnavailable(str(exc)) from exc
+
+        try:
+            # 全新容器（一次性模式下总是如此）无需清理；复用容器才重启 + 清目录
+            session = open_clean_session(self._settings, lease.container_id, reset=lease.reused)
+        except Exception as exc:
+            self._pool.discard(lease)
+            self._tracer.event("sandbox_attach_failed", container=lease.short_id, error=repr(exc))
+            raise SandboxUnavailable(f"沙箱容器不可用：{_redact(str(exc))}") from exc
+
+        self._lease = lease
+        self._session = session
+        self._lease_rotated = self._ever_leased
+        self._ever_leased = True
+        # 下面三项是"容器作用域"状态：换了容器必须清零，否则会串文件、串产物、漏回传
+        self._uploaded.clear()
+        self._skill_files.clear()
+        self._seen_artifacts.clear()
+        self._hard_failures = 0
+        self._started_at = time.time()
+        self._ensure_dirs()
+        self._replay_uploads()
+        elapsed = round((time.perf_counter() - started) * 1000)
+        self._tracer.event("lease_acquired", container=lease.short_id, duration_ms=elapsed)
+        logger.info("会话 %s 已挂上容器 %s（%d ms）", self._session_id, lease.short_id, elapsed)
 
     def start(self) -> None:
         with self._lock:
+            if self._pool is not None:
+                if self._session is None:
+                    self._attach_unlocked()
+                return
             self._start_unlocked()
 
     def _start_unlocked(self) -> None:
@@ -204,26 +278,49 @@ class SandboxRuntime:
 
     def _ensure_dirs(self) -> None:
         assert self._session is not None
-        self._session.execute_command(f"mkdir -p {DATA_DIR} {WORK_DIR} {OUT_DIR}")
+        self._session.execute_command(f"mkdir -p {DATA_DIR} {WORK_DIR} {OUT_DIR} {SKILLS_DIR}")
 
     def close(self) -> None:
         with self._lock:
-            if self._session is None:
-                return
-            try:
-                self._session.close()
-            except Exception:  # noqa: BLE001 - 关闭阶段不应再抛错影响退出
-                logger.debug("关闭沙箱会话时出错", exc_info=True)
-            finally:
-                self._tracer.event("sandbox_close", executions=self._exec_seq, recoveries=self._recoveries)
-                if self._started_at:
-                    self._last_uptime = int(time.time() - self._started_at)
-                self._session = None
-                self._started_at = None
+            self._detach_unlocked(discard=False)
+
+    def _detach_unlocked(self, *, discard: bool) -> None:
+        """断开内核并归还容器。销毁权属于池，运行时不删容器。"""
+        session, lease = self._session, self._lease
+        if session is None and lease is None:
+            return
+        self._session = None
+        self._lease = None
+        try:
+            if session is not None:
+                session.close()  # 交互层 close 会先 SIGTERM runner，再只断开连接
+        except Exception:  # noqa: BLE001 - 关闭阶段不应再抛错影响退出
+            logger.debug("关闭沙箱会话时出错", exc_info=True)
+        finally:
+            self._tracer.event("sandbox_close", executions=self._exec_seq, recoveries=self._recoveries)
+            if self._started_at:
+                self._last_uptime = int(time.time() - self._started_at)
+            self._started_at = None
+            self._uploaded.clear()
+            self._skill_files.clear()
+            self._seen_artifacts.clear()
+        if lease is not None and self._pool is not None:
+            if discard or lease.dead:
+                self._pool.discard(lease)
+            else:
+                self._pool.release(lease)
+
+    def release_lease(self) -> None:
+        """空闲归还：会话对象保留，下一轮再租。"""
+        self.close()
 
     def reset(self) -> None:
-        """显式重建容器：内存状态清空，已上传文件自动重放。"""
+        """显式重建：内存状态清空，已上传文件自动重放。"""
         with self._lock:
+            if self._pool is not None:
+                self._detach_unlocked(discard=True)
+                self.ensure_attached()
+                return
             self.close()
             self._start_unlocked()
             self._replay_uploads()
@@ -242,30 +339,133 @@ class SandboxRuntime:
             self._require_session()
             name = remote_name or host_path.name
             remote = f"{DATA_DIR}/{name}"
-            try:
-                self._session.copy_to_runtime(str(host_path), remote)
-                stat = self._session.execute_command(f"stat -c %s {shlex.quote(remote)}")
-            except (SandboxError, DockerException) as exc:
-                raise SandboxUnavailable(f"上传失败：{exc}") from exc
-
-            actual = int((stat.stdout or "0").strip() or 0)
-            expected = host_path.stat().st_size
-            if actual != expected:
-                msg = f"上传校验失败：期望 {expected} 字节，容器内实际 {actual} 字节"
-                raise SandboxUnavailable(msg)
-
-            self._uploaded[remote] = host_path
+            expected = self._copy_upload(host_path, remote)
             self._tracer.event("upload", filename=name, remote=remote, size=expected, sha256=sha256[:16])
             return RemoteFile(name=name, remote_path=remote, size_bytes=expected, sha256=sha256)
 
-    def _replay_uploads(self) -> None:
-        """会话重建后重放文件；失败要显式记录，不能假装数据还在。"""
-        for remote, host in list(self._uploaded.items()):
+    def _copy_upload(self, host_path: Path, remote: str) -> int:
+        """拷贝 + 字节数校验 + 记账。调用方必须持有锁且已有会话。"""
+        assert self._session is not None
+        try:
+            self._session.copy_to_runtime(str(host_path), remote)
+            stat = self._session.execute_command(f"stat -c %s {shlex.quote(remote)}")
+        except (SandboxError, DockerException) as exc:
+            raise SandboxUnavailable(f"上传失败：{exc}") from exc
+
+        actual = int((stat.stdout or "0").strip() or 0)
+        expected = host_path.stat().st_size
+        if actual != expected:
+            msg = f"上传校验失败：期望 {expected} 字节，容器内实际 {actual} 字节"
+            raise SandboxUnavailable(msg)
+        self._uploaded[remote] = host_path
+        return expected
+
+    def sync_uploads(self, uploads: dict[str, StagedFile] | None = None) -> list[str]:
+        """把会话登记过、但还没进容器的文件补齐（幂等）。"""
+        source = uploads if uploads is not None else (self._upload_source or {})
+        with self._lock:
+            self._require_session()
+            synced: list[str] = []
+            for name, staged in source.items():
+                remote = f"{DATA_DIR}/{name}"
+                if remote in self._uploaded:
+                    continue
+                try:
+                    self._copy_upload(staged.host_path, remote)
+                except SandboxUnavailable:
+                    raise
+                synced.append(name)
+            if synced:
+                self._tracer.event("upload_replay", files=synced)
+            return synced
+
+    def sync_skills(self, skills: list[Any] | None = None) -> list[str]:
+        """把技能脚本与参考文件重放进容器（幂等）。
+
+        容器内的 ``/sandbox/skills`` 一律当作「可丢弃的缓存」：换租会丢、复用模式下
+        上一个租户还可能改它。所以判据是 (size, mtime) 指纹，不一致就按宿主版本覆盖回去。
+        """
+        if not self._settings.skills_enabled:
+            return []
+        if skills is None:
+            from ..skills import scan_skills
+
+            skills = scan_skills(self._settings)
+        if not skills:
+            return []
+
+        with self._lock:
+            if self._session is None:
+                return []
+            pending: list[tuple[Path, str, tuple[int, float]]] = []
+            for skill in skills:
+                for sub in ("scripts", "references"):
+                    base = skill.root / sub
+                    if not base.is_dir():
+                        continue
+                    for host in sorted(base.rglob("*")):
+                        if not host.is_file():
+                            continue
+                        relative = host.relative_to(skill.root).as_posix()
+                        remote = f"{SKILLS_DIR}/{skill.name}/{relative}"
+                        stat = host.stat()
+                        fingerprint = (stat.st_size, stat.st_mtime)
+                        if self._skill_files.get(remote) == fingerprint:
+                            continue
+                        pending.append((host, remote, fingerprint))
+            if not pending:
+                return []
+
+            # 容器里的子目录不会自动出现（put_archive 只认已存在的父目录），先一次性建齐：
+            # 少了这一步，拷贝会 404，模型看到的是"脚本不存在"，然后开始瞎猜路径。
+            directories = sorted({remote.rsplit("/", 1)[0] for _, remote, _ in pending})
             try:
-                self._session.copy_to_runtime(str(host), remote)  # type: ignore[union-attr]
+                self._session.execute_command("mkdir -p " + " ".join(shlex.quote(item) for item in directories))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("创建技能目录失败：%s", exc)
+                self._tracer.event("skill_mkdir_failed", error=repr(exc))
+                return []
+
+            synced: list[str] = []
+            for host, remote, fingerprint in pending:
+                try:
+                    self._session.copy_to_runtime(str(host), remote)
+                except Exception as exc:  # noqa: BLE001 - 单个文件失败不该让整轮不可用
+                    logger.warning("同步技能文件失败 %s: %s", remote, exc)
+                    self._tracer.event("skill_sync_failed", remote=remote, error=repr(exc))
+                    continue
+                self._skill_files[remote] = fingerprint
+                synced.append(remote)
+            if synced:
+                self._tracer.event("skill_sync", files=synced)
+            return synced
+
+    def _replay_skills(self) -> None:
+        """换租/重建后重放技能。失败只告警：模型仍能读技能正文，只是暂时跑不了脚本。"""
+        try:
+            self.sync_skills()
+        except SandboxUnavailable:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("重放技能失败：%s", exc)
+            self._tracer.event("skill_replay_failed", error=repr(exc))
+
+    def _replay_uploads(self) -> None:
+        """租到新容器后重放文件；失败要显式记录，不能假装数据还在。"""
+        assert self._session is not None
+        if self._upload_source is not None:
+            items = [(f"{DATA_DIR}/{name}", staged.host_path) for name, staged in self._upload_source.items()]
+        else:
+            items = list(self._uploaded.items())
+        for remote, host in items:
+            try:
+                self._session.copy_to_runtime(str(host), remote)
+                self._uploaded[remote] = host
             except Exception as exc:  # noqa: BLE001
                 logger.warning("重放上传文件失败 %s: %s", remote, exc)
                 self._tracer.event("replay_failed", remote=remote, error=repr(exc))
+        # 技能文件与上传文件同属"换容器就必须补回来"的东西，跟着这里一起重放
+        self._replay_skills()
 
     def list_files(self) -> str:
         with self._lock:
@@ -313,6 +513,8 @@ class SandboxRuntime:
                         stderr="沙箱当前不可用，且自动重建失败。请检查 Docker 是否运行、镜像是否存在。",
                         duration_ms=0,
                     )
+            if self._pool is not None and self._lease is not None:
+                self._pool.touch(self._lease)
 
             started = time.perf_counter()
             recovered = False
@@ -333,7 +535,7 @@ class SandboxRuntime:
                     chart_errors=report.errors,
                 )
                 self._log_exec(result, code, purpose)
-                return result
+                return self._apply_lease_note(result)
 
             except SandboxTimeoutError as exc:
                 duration = int((time.perf_counter() - started) * 1000)
@@ -385,9 +587,24 @@ class SandboxRuntime:
 
     def _require_session(self) -> None:
         if self._session is None:
+            if self._pool is not None:
+                # 池模式下绝不隐式建容器：否则会绕过池，池容量与回收全部失效
+                raise SandboxUnavailable("沙箱租约已释放，需要重新获取容器")
             self._start_unlocked()
         if self._hard_failures >= 2:
             raise SandboxUnavailable("连续失败次数过多")
+
+    def _apply_lease_note(self, result: ExecResult) -> ExecResult:
+        """租约换代后的第一次执行，明确告诉模型变量已不在。"""
+        if not self._lease_rotated:
+            return result
+        self._lease_rotated = False
+        message = (
+            "本轮已重新分配沙箱容器（上一个已归还池），之前的 Python 变量已丢失；"
+            "已上传文件已自动重放，请重新从 /sandbox/data 读取，不要假设旧变量仍存在。"
+        )
+        result.note = f"{result.note}\n{message}" if result.note else message
+        return result
 
     def _probe(self) -> bool:
         """轻量探活：内核是否还能响应。"""
@@ -398,12 +615,16 @@ class SandboxRuntime:
             return False
 
     def _recover(self) -> bool:
-        """关闭并重建容器，然后重放文件。失败返回 False，由调用方降级。"""
+        """丢弃当前容器并换一个新的，然后重放文件。失败返回 False，由调用方降级。"""
         self._tracer.event("sandbox_recover_start")
         try:
-            self.close()
-            self._start_unlocked()
-            self._replay_uploads()
+            if self._pool is not None:
+                self._detach_unlocked(discard=True)
+                self._attach_unlocked(timeout_s=0)  # 自愈不排队：拿不到就诚实报错
+            else:
+                self.close()
+                self._start_unlocked()
+                self._replay_uploads()
             self._hard_failures = 0
             self._recoveries += 1
             self._tracer.event("sandbox_recover_ok")
@@ -519,11 +740,20 @@ class SandboxRuntime:
     @property
     def stats(self) -> dict[str, Any]:
         uptime = int(time.time() - self._started_at) if self._started_at else self._last_uptime
+        lease = self._lease
         return {
             "executions": self._exec_seq,
             "recoveries": self._recoveries,
             "uptime_s": uptime,
             "running": self._session is not None,
+            "skills": len(self._skill_files),
+            "lease": None
+            if lease is None
+            else {
+                "token": lease.token[:8],
+                "container": lease.short_id,
+                "held_s": int(time.time() - lease.acquired_at),
+            },
         }
 
 

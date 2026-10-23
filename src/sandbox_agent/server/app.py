@@ -30,8 +30,9 @@ from ..config import Settings, load_settings
 from ..ingest import ALLOWED_SUFFIXES, UploadRejected, safe_name
 from ..logging_setup import setup_logging
 from ..runner import execute_turn
+from ..sandbox.pool import LeasePool, WaitInfo
 from ..sandbox.runtime import artifact_kind
-from .manager import SessionManager, WebSession
+from .manager import SessionCapacityError, SessionManager, WebSession
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,20 @@ class ToolStream(BaseCallbackHandler):
         if name == "run_python":
             payload["code"] = str(args.get("code") or "")[:12000]
             payload["purpose"] = str(args.get("purpose") or "")[:200]
+        elif name.startswith("ch_"):
+            # SQL 要可见，否则用户只看到"成功 · 返回 1 行"，不知道查了什么
+            payload["sql"] = str(args.get("sql") or "")[:4000]
+            payload["purpose"] = str(args.get("purpose") or "")[:200]
+            if args.get("database"):
+                payload["target"] = str(args.get("database"))[:120]
+            if args.get("name"):
+                payload["target"] = str(args.get("name"))[:120]
+        elif name == "run_skill_script":
+            # 用户要看懂"跑了哪个技能的哪个脚本"，否则只看到工具名等于看了个寂寞
+            payload["target"] = f"{args.get('skill') or '?'}/{args.get('script') or '?'}"[:200]
+            payload["purpose"] = str(args.get("args") or "")[:200]
+        elif name == "read_file":
+            payload["target"] = str(args.get("file_path") or "")[:200]
         elif args.get("filename"):
             payload["target"] = str(args.get("filename"))[:200]
         logger.info("调用工具 %s%s", name, f" · {payload.get('purpose')}" if payload.get("purpose") else "")
@@ -77,6 +92,10 @@ class ToolStream(BaseCallbackHandler):
             {
                 "id": str(kwargs.get("run_id") or ""),
                 "summary": summary[:180],
+                # 完整输出要给到前端：只发首行的话，用户看不到表格，也回溯不了
+                # 上一次查询返回了什么。12000 覆盖 run_python 的 8000 字符上限，
+                # 避免前端看到的比模型看到的还少。
+                "output": text[:12000],
                 "ok": "成功" in summary,
             },
         )
@@ -182,16 +201,23 @@ def decode_partial_json_field(raw: str, key: str) -> str:
 def create_app(
     settings: Settings | None = None,
     agent_factory: Any | None = None,
+    pool: LeasePool | None = None,
 ) -> FastAPI:
-    """``agent_factory`` 用于测试注入脚本模型；生产走默认的 build_agent。"""
+    """``agent_factory`` / ``pool`` 用于测试注入；生产走默认的 build_agent 与自建池。"""
     settings = settings or load_settings()
     settings.ensure_dirs()
-    manager = SessionManager(settings, agent_factory=agent_factory)
+    lease_pool = pool if pool is not None else (LeasePool(settings) if settings.pool_enabled else None)
+    manager = SessionManager(settings, agent_factory=agent_factory, pool=lease_pool)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> Iterator[None]:
+        # 预热放后台：Docker 没起来也不能卡住 HTTP 启动
+        if lease_pool is not None:
+            threading.Thread(target=lease_pool.start, name="pool-start", daemon=True).start()
         yield
         manager.close_all()
+        if lease_pool is not None:
+            lease_pool.close()
 
     app = FastAPI(
         title="sandbox-agent",
@@ -216,6 +242,7 @@ def create_app(
             "has_key": settings.resolve_api_key() is not None,
             "sessions": manager.count,
             "max_sessions": settings.max_sessions,
+            "pool": manager.pool_stats(),
         }
 
     @app.post("/api/sessions")
@@ -224,13 +251,14 @@ def create_app(
             raise HTTPException(400, "未配置模型 API Key，请检查 .env")
         try:
             web_session = manager.create()
-        except Exception as exc:  # 容器起不来要给人话
-            raise HTTPException(503, f"沙箱启动失败：{type(exc).__name__}: {exc}") from exc
+        except SessionCapacityError as exc:
+            raise HTTPException(429, str(exc)) from exc
         return {
             "id": web_session.id,
             "model": settings.model,
             "image": settings.image,
             "timeout_s": settings.cell_timeout_s,
+            "queue_timeout_s": settings.pool_acquire_timeout_s,
         }
 
     @app.delete("/api/sessions/{session_id}")
@@ -284,6 +312,19 @@ def create_app(
         target = (root / name).resolve()
         if not target.is_relative_to(root) or not target.is_file():
             raise HTTPException(404, "产物不存在")
+        if target.suffix.lower() in {".html", ".htm"}:
+            # 产物内容来自模型/技能脚本，同源按 text/html 下发等于给了它一段可执行脚本
+            # （读同源接口、带上用户的会话）。强制下载 + nosniff，双击打开时按本地文件处理。
+            return FileResponse(
+                target,
+                media_type="application/octet-stream",
+                filename=target.name,
+                headers={
+                    "Content-Disposition": f'attachment; filename="{target.name}"',
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy": "sandbox",
+                },
+            )
         return FileResponse(target)
 
     @app.post("/api/sessions/{session_id}/messages")
@@ -323,6 +364,20 @@ def create_app(
             logger.info("会话 %s 收到提问：%s", session_id, preview)
             # 边算边推：图一落盘就能看见，不必等整轮结束
             runtime.on_artifact = lambda item: emit_artifact(item.name, item.size_bytes)
+
+            def on_wait(info: WaitInfo) -> None:
+                # 池满排队：让前端知道"在等，不是卡死"
+                emit(
+                    "queued",
+                    {
+                        "waited_s": info.waited_s,
+                        "timeout_s": info.timeout_s,
+                        "in_use": info.in_use,
+                        "idle": info.idle,
+                        "max": info.max_size,
+                    },
+                )
+
             try:
                 outcome = execute_turn(
                     web_session.session,
@@ -330,6 +385,7 @@ def create_app(
                     web_session.history,
                     payload.content,
                     callbacks=[ToolStream(emit), TokenStream(emit)],
+                    on_wait=on_wait,
                 )
                 artifacts_root = web_session.session.directory / "artifacts"
                 for path in outcome.artifacts:
@@ -448,7 +504,7 @@ def main() -> None:
         help="日志文件路径；传空字符串则只输出到控制台",
     )
     parser.add_argument("--access-log", action="store_true", help="额外打印每条 HTTP 请求")
-    parser.add_argument("--cleanup", action="store_true", help="清理残留的沙箱容器后退出")
+    parser.add_argument("--cleanup", action="store_true", help="清理残留的沙箱/池容器后退出")
     args = parser.parse_args()
 
     if args.cleanup:
@@ -461,6 +517,16 @@ def main() -> None:
 
     logger.info("Agent 服务启动 → http://%s:%d", args.host, args.port)
     logger.info("模型 %s @ %s", settings.model, settings.model_base_url or "默认端点")
+    if settings.pool_enabled:
+        logger.info(
+            "容器池 size=%d prewarm=%d 排队上限=%ds 空闲回收=%ds",
+            settings.pool_size,
+            settings.pool_prewarm,
+            settings.pool_acquire_timeout_s,
+            settings.lease_idle_ttl_s,
+        )
+    else:
+        logger.info("容器池已关闭（POOL_ENABLED=0）：回到一会话一容器")
     logger.info(
         "工作目录 %s ｜ 日志 %s",
         settings.workspace_dir.resolve(),

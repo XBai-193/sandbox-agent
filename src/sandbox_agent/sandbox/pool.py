@@ -1,0 +1,425 @@
+"""容器池与会话租约。
+
+分层职责：
+
+- ``llm_sandbox.pool`` 负责**容器**的创建、预热、健康检查与回收；
+- 这一层负责**租约**：谁在用哪个容器、排队多久、什么时候归还、脏容器怎么销毁；
+- 内核的干净与否则交给 ``kernel.CleanKernelSession``。
+
+池里只放容器、不放 session——``InteractiveSandboxSession`` 与容器是一对一绑定的，
+每次租借现场新建一个会话对象，租借结束就 ``close()``（只断开，不删容器）。
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from llm_sandbox.const import SandboxBackend
+from llm_sandbox.pool import (
+    ExhaustionStrategy,
+    PoolClosedError,
+    PoolConfig,
+    PoolExhaustedError,
+    create_pool_manager,
+)
+
+from ..config import Settings
+from .docker_env import ensure_docker_endpoint
+
+logger = logging.getLogger(__name__)
+
+# 本方案依赖的上游私有成员（0.3.46）。升级 llm-sandbox 后必须重新校验。
+_REQUIRED_PRIVATE = ("_destroy_container", "_lock", "_pool")
+
+# 排队轮询间隔：比 Condition.wait 多花一点 CPU，换来"每请求超时 + 进度回调 + 压力回收"
+_POLL_INTERVAL_S = 0.2
+_NOTICE_INTERVAL_S = 2.0
+_PRESSURE_INTERVAL_S = 1.0
+_WATCHDOG_INTERVAL_S = 15.0
+
+
+class PoolUnavailable(RuntimeError):
+    """池不可用（Docker 未启动、版本不兼容、正在关闭）。"""
+
+
+class LeaseTimeout(PoolUnavailable):
+    """排队超时：池满且等待超过上限。"""
+
+
+def runtime_configs(
+    settings: Settings,
+    *,
+    pooled: bool = False,
+    instance_id: str | None = None,
+) -> dict[str, Any]:
+    """交给 Docker SDK 的硬约束。这是真正的隔离边界，池容器与会话容器必须一致。
+
+    关于 ``DAC_OVERRIDE``：llm-sandbox 的 Docker 后端把容器用户硬编码为 root
+    （``docker.py`` 里 ``"user": "root"``），而镜像里的工作目录属于 uid 1000。
+    丢弃全部 capability 后，root 也无法写入这些目录，交互式内核起不来。
+    """
+    labels = {"sandbox-agent": "runtime"}
+    if pooled:
+        labels["sandbox-agent.pool"] = "1"
+    if instance_id:
+        # 每个进程一个实例号：退出时按它清扫本进程创建的容器，不会误伤同机其他实例
+        labels["sandbox-agent.instance"] = instance_id
+    return {
+        "network_mode": settings.network_mode,
+        "mem_limit": settings.mem_limit,
+        "pids_limit": settings.pids_limit,
+        "cap_drop": ["ALL"],
+        "cap_add": ["DAC_OVERRIDE"],
+        "security_opt": ["no-new-privileges:true"],
+        # 注：不用 read_only=True——Docker 的 archive API 会拒绝向只读根写入，
+        # 而 llm-sandbox 用 put_archive 往 /sandbox/data 传文件（即使该路径是 tmpfs）。
+        # 租户隔离改由「每次租借重启容器 + 清目录 + venv 指纹校验」实现。
+        "tmpfs": {"/tmp": "rw,nosuid,size=128m"},
+        "init": True,
+        "labels": labels,
+    }
+
+
+@dataclass(slots=True)
+class WaitInfo:
+    """排队进度，用于 SSE 推给前端。"""
+
+    waited_s: float
+    timeout_s: float
+    in_use: int
+    idle: int
+    total: int
+    max_size: int
+
+
+@dataclass(slots=True)
+class Lease:
+    """一次容器租借。会话粘着它，直到空闲归还或池压力回收。"""
+
+    token: str
+    container_id: str
+    session_id: str
+    pooled: Any
+    acquired_at: float
+    last_active: float
+    use_count: int = 0
+    dead: bool = False
+    reused: bool = False
+
+    def touch(self) -> None:
+        self.last_active = time.time()
+
+    @property
+    def short_id(self) -> str:
+        return self.container_id[:12]
+
+
+class LeasePool:
+    """把上游容器池包成"按会话租借"的接口。"""
+
+    def __init__(self, settings: Settings, *, pool: Any | None = None, client: Any | None = None) -> None:
+        self._settings = settings
+        self._pool = pool
+        self._client = client
+        self._instance_id = uuid.uuid4().hex[:12]
+        self._lock = threading.Lock()
+        self._create_lock = threading.Lock()
+        self._live: dict[str, Lease] = {}
+        self._waiting = 0
+        self._closed = False
+        self._started = False
+        self._pressure: Callable[[], bool] | None = None
+        self._watchdog: threading.Thread | None = None
+        self._shutdown = threading.Event()
+
+    # ------------------------------------------------------------------ 生命周期
+    def start(self) -> None:
+        """建池并启动后台线程。失败只记日志，不阻断服务启动。"""
+        with self._lock:
+            if self._started or self._closed:
+                return
+            self._started = True
+        try:
+            self._ensure_pool()
+        except Exception as exc:  # noqa: BLE001 - Docker 没起来也要能开服务
+            logger.error("容器池启动失败：%s", exc)
+            with self._lock:
+                self._started = False
+            return
+        self._watchdog = threading.Thread(target=self._watchdog_loop, name="lease-watchdog", daemon=True)
+        self._watchdog.start()
+        logger.info(
+            "容器池已就绪（size=%d，prewarm=%d，标签 sandbox-agent.pool=1）",
+            self._settings.pool_size,
+            self._settings.pool_prewarm,
+        )
+
+    def close(self) -> None:
+        """关闭池：销毁全部容器（含在执行中的）。必须放在停流量之后调用。"""
+        with self._lock:
+            self._closed = True
+            self._started = False
+            pool, self._pool = self._pool, None
+            self._live.clear()
+        self._shutdown.set()
+        if pool is not None:
+            try:
+                pool.close()
+            except Exception:  # noqa: BLE001
+                logger.warning("关闭容器池时出错", exc_info=True)
+        # 兜底：上游在并发边界上偶尔会丢引用，按实例标签再扫一遍，确保不留容器
+        self._sweep_orphans()
+
+    def _sweep_orphans(self) -> None:
+        """删除本进程创建、但已不在池记录里的容器。"""
+        client = self._client
+        if client is None:
+            return
+        try:
+            leftovers = client.containers.list(
+                all=True, filters={"label": f"sandbox-agent.instance={self._instance_id}"}
+            )
+        except Exception:  # noqa: BLE001 - Docker 已停也不该影响退出
+            logger.debug("清扫遗留容器失败", exc_info=True)
+            return
+        for container in leftovers:
+            try:
+                container.remove(force=True)
+            except Exception:  # noqa: BLE001
+                logger.debug("删除遗留容器失败 %s", getattr(container, "id", "?"), exc_info=True)
+        if leftovers:
+            logger.info("退出清扫：删除本进程遗留容器 %d 个", len(leftovers))
+
+    def _ensure_pool(self) -> Any:
+        with self._create_lock:
+            if self._closed:
+                raise PoolUnavailable("容器池已关闭")
+            if self._pool is None:
+                ensure_docker_endpoint()
+                import docker
+
+                client = self._client or docker.from_env()
+                self._client = client
+                self._pool = create_pool_manager(
+                    client=client,
+                    backend=SandboxBackend.DOCKER,
+                    config=self._pool_config(),
+                    lang="python",
+                    image=self._settings.image,
+                    runtime_configs=runtime_configs(
+                        self._settings, pooled=True, instance_id=self._instance_id
+                    ),
+                    keep_template=True,  # 别在归还时把镜像删掉
+                    verbose=False,
+                    skip_environment_setup=True,  # 镜像已含 venv 与全部依赖
+                    execution_timeout=self._settings.cell_timeout_s,
+                )
+            self._check_upstream(self._pool)
+            return self._pool
+
+    def _pool_config(self) -> PoolConfig:
+        return PoolConfig(
+            max_pool_size=self._settings.pool_size,
+            min_pool_size=self._settings.pool_prewarm,
+            # 长驻池：上游默认空闲 5 分钟 / 存活 1 小时就会销毁容器，必须关掉
+            idle_timeout=None,
+            max_container_lifetime=None,
+            # 每次租借都会重启 + 清目录；这里再兜一层：复用 N 次后换新容器，
+            # 因为 venv 必须保留（离线装不回来），只有换容器能清掉写进 venv 的东西。
+            max_container_uses=self._settings.pool_reuse_limit,
+            health_check_interval=60.0,
+            # 排队自己实现：需要"每请求超时 + 进度回调 + 压力回收"，上游 WAIT 只有一个全局超时
+            exhaustion_strategy=ExhaustionStrategy.FAIL_FAST,
+            enable_prewarming=self._settings.pool_prewarm > 0,
+        )
+
+    @staticmethod
+    def _check_upstream(pool: Any) -> None:
+        missing = [name for name in _REQUIRED_PRIVATE if not hasattr(pool, name)]
+        if missing:
+            raise PoolUnavailable(
+                f"llm-sandbox 版本不兼容：缺少 {', '.join(missing)}；本方案基于 0.3.46"
+            )
+
+    # ------------------------------------------------------------------ 租借
+    def acquire(
+        self,
+        session_id: str,
+        *,
+        timeout_s: float | None = None,
+        on_wait: Callable[[WaitInfo], None] | None = None,
+    ) -> Lease:
+        """取一个容器；池满时轮询等待，超时抛 ``LeaseTimeout``。"""
+        pool = self._ensure_pool()
+        timeout = self._settings.pool_acquire_timeout_s if timeout_s is None else timeout_s
+        started = time.monotonic()
+        last_notice = last_pressure = -1e9
+        with self._lock:
+            self._waiting += 1
+        try:
+            while True:
+                try:
+                    pooled = pool.acquire()
+                except PoolExhaustedError as exc:
+                    waited = time.monotonic() - started
+                    if on_wait is not None and waited - last_notice >= _NOTICE_INTERVAL_S:
+                        last_notice = waited
+                        on_wait(self.wait_info(waited, timeout))
+                    if self._pressure is not None and waited - last_pressure >= _PRESSURE_INTERVAL_S:
+                        last_pressure = waited
+                        try:
+                            self._pressure()
+                        except Exception:  # noqa: BLE001 - 回收失败不能打断等待
+                            logger.warning("池压力回收失败", exc_info=True)
+                    if waited >= timeout:
+                        info = self.wait_info(waited, timeout)
+                        raise LeaseTimeout(
+                            f"沙箱池已满（{info.in_use}/{info.max_size} 在占用），"
+                            f"排队 {timeout:.0f}s 仍未获得容器，请稍后重试"
+                        ) from exc
+                    time.sleep(_POLL_INTERVAL_S)
+                    continue
+                except PoolClosedError as exc:
+                    raise PoolUnavailable("容器池正在关闭") from exc
+                except LeaseTimeout:
+                    raise
+                except Exception as exc:
+                    raise PoolUnavailable(f"申请容器失败：{type(exc).__name__}: {exc}") from exc
+
+                lease = Lease(
+                    token=uuid.uuid4().hex,
+                    container_id=str(pooled.container_id),
+                    session_id=session_id,
+                    pooled=pooled,
+                    acquired_at=time.time(),
+                    last_active=time.time(),
+                    reused=getattr(pooled, "use_count", 1) > 1,
+                )
+                with self._lock:
+                    self._live[lease.token] = lease
+                snapshot = self.stats()
+                logger.info(
+                    "会话 %s 租到容器 %s（占用 %d/%d）",
+                    session_id,
+                    lease.short_id,
+                    snapshot.get("in_use", 0),
+                    snapshot.get("max", 0),
+                )
+                return lease
+        finally:
+            with self._lock:
+                self._waiting = max(0, self._waiting - 1)
+
+    def release(self, lease: Lease, *, discard: bool = False) -> None:
+        """归还容器；``discard=True`` 表示容器不可信，直接销毁、绝不回池。"""
+        with self._lock:
+            known = self._live.pop(lease.token, None)
+        if known is None:  # 幂等：重复归还直接忽略
+            return
+        lease.touch()
+        # 默认一次性使用：可写层里可能有任何东西（venv、site-packages、/etc…），
+        # 逐个清理永远清不干净，只有销毁才能保证下一个会话拿到"从镜像长出来"的容器。
+        if discard or lease.dead or not self._settings.pool_reuse_containers:
+            self._destroy(lease)
+            return
+        pool = self._pool
+        if pool is None or self._closed:
+            self._destroy(lease)
+            return
+        try:
+            pool.release(lease.pooled)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("归还容器 %s 失败，改为销毁：%s", lease.short_id, exc)
+            self._destroy(lease)
+
+    def discard(self, lease: Lease) -> None:
+        self.release(lease, discard=True)
+
+    def touch(self, lease: Lease) -> None:
+        lease.use_count += 1
+        lease.touch()
+
+    def _destroy(self, lease: Lease) -> None:
+        pool = self._pool
+        if pool is None:
+            return
+        try:
+            with pool._lock:
+                pool._destroy_container(lease.pooled)
+            logger.warning("容器 %s 已销毁（脏租约）", lease.short_id)
+        except Exception:  # noqa: BLE001
+            logger.warning("销毁容器 %s 失败，尝试强制删除", lease.short_id, exc_info=True)
+            try:
+                lease.pooled.container.remove(force=True)
+            except Exception:  # noqa: BLE001
+                logger.warning("强制删除容器 %s 也失败", lease.short_id, exc_info=True)
+
+    def set_pressure_hook(self, hook: Callable[[], bool] | None) -> None:
+        """池满时的回收回调：让管理器归还一个空闲会话的容器。"""
+        self._pressure = hook
+
+    # ------------------------------------------------------------------ 观测
+    def wait_info(self, waited_s: float, timeout_s: float) -> WaitInfo:
+        stats = self.stats()
+        return WaitInfo(
+            waited_s=round(waited_s, 1),
+            timeout_s=float(timeout_s),
+            in_use=int(stats.get("in_use", 0)),
+            idle=int(stats.get("idle", 0)),
+            total=int(stats.get("total", 0)),
+            max_size=int(stats.get("max", self._settings.pool_size)),
+        )
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            waiting = self._waiting
+        base: dict[str, Any] = {
+            "enabled": True,
+            "ready": False,
+            "max": self._settings.pool_size,
+            "prewarm": self._settings.pool_prewarm,
+            "total": 0,
+            "in_use": 0,
+            "idle": 0,
+            "waiting": waiting,
+            "leases": len(self._live),
+        }
+        pool = self._pool
+        if pool is None:
+            return base
+        try:
+            raw = pool.get_stats()
+        except Exception:  # noqa: BLE001 - 指标失败不能影响接口
+            return base
+        counts = raw.get("state_counts") or {}
+        base.update(
+            ready=True,
+            total=int(raw.get("total_size", 0)),
+            in_use=int(counts.get("busy", 0)),
+            idle=int(counts.get("idle", 0)),
+        )
+        return base
+
+    # ------------------------------------------------------------------ 后台
+    def _watchdog_loop(self) -> None:
+        """回收"拿着容器但长时间没有心跳"的租约（线程死亡 / 轮次卡死）。"""
+        while not self._shutdown.wait(_WATCHDOG_INTERVAL_S):
+            threshold = max(self._settings.lease_idle_ttl_s, self._settings.cell_timeout_s * 3)
+            now = time.time()
+            with self._lock:
+                stale = [item for item in self._live.values() if now - item.last_active > threshold]
+            for lease in stale:
+                logger.warning(
+                    "租约 %s（容器 %s）超过 %ds 无心跳，强制回收",
+                    lease.token[:8],
+                    lease.short_id,
+                    threshold,
+                )
+                lease.dead = True
+                self.release(lease, discard=True)

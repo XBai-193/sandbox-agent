@@ -37,6 +37,12 @@ NETWORK_MODULES = frozenset(
         "xmlrpc",
         "websocket",
         "websockets",
+        # 数据库驱动：容器断网且未安装，提前拦下并指向 ch_export_query
+        "clickhouse_connect",
+        "clickhouse_driver",
+        "pymysql",
+        "psycopg2",
+        "sqlalchemy",
     }
 )
 
@@ -123,6 +129,11 @@ class ScanResult:
             "/sandbox/work（中间产物）、/sandbox/out（交付产物）之内。",
             "- 如果确实需要某项能力，请在回答里说明限制，而不是尝试绕过。",
         ]
+        if any(f.rule == "network" and "clickhouse" in f.detail for f in blocks):
+            lines.append(
+                "- 要查数据库请改用 `ch_list_tables` / `ch_query` / `ch_export_query` 工具（由宿主代访）；"
+                "需要明细就先 `ch_export_query` 导出 parquet 到 /sandbox/data，再用 pandas 读。"
+            )
         return "\n".join(lines)
 
 

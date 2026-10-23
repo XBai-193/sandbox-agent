@@ -14,8 +14,9 @@ from langchain.chat_models import init_chat_model
 from langchain_core.messages import BaseMessage
 
 from .config import Settings
-from .prompts import SYSTEM_PROMPT
+from .prompts import SKILL_RULES, SYSTEM_PROMPT
 from .session import Session
+from .skills import build_skills_middleware
 from .tools import build_tools
 
 logger = logging.getLogger(__name__)
@@ -40,10 +41,13 @@ def build_agent(session: Session, model: Any | None = None) -> Any:
     """装配智能体。``model`` 可注入，便于用脚本模型做确定性回归测试。"""
     tools = build_tools(session)
     logger.debug("工具清单：%s", [t.name for t in tools])
+    # 技能中间件只做"发现 + 按需披露正文"，不含任何文件写入能力
+    middleware = build_skills_middleware(session.settings)
     return create_agent(
         model=model if model is not None else build_chat_model(session.settings),
         tools=tools,
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=SYSTEM_PROMPT + (SKILL_RULES if middleware else ""),
+        middleware=middleware,
         name="data_analyst",
     )
 

@@ -4,7 +4,13 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { createSession, deleteSession, listFiles, sendMessage, uploadFile } from './api'
 import ChatMessage from './components/ChatMessage.vue'
 import Sidebar from './components/Sidebar.vue'
-import type { ChatMessage as ChatMessageType, FileItem, SessionInfo, StreamEvent } from './types'
+import type {
+  ArtifactItem,
+  ChatMessage as ChatMessageType,
+  FileItem,
+  SessionInfo,
+  StreamEvent,
+} from './types'
 
 const SUGGESTIONS = ['各区域销售额排名如何？', '6 月有没有异常？', '只看华南，画月度趋势图']
 
@@ -32,6 +38,22 @@ let flushTimer: number | undefined
 
 function resetTokenBuffer(): void {
   tokenBuffer = ''
+  if (flushTimer !== undefined) {
+    clearTimeout(flushTimer)
+    flushTimer = undefined
+  }
+}
+
+/** 把缓冲里的 token 立刻落到正文，再清空计时器。
+ *
+ * 工具调用紧跟在一次生成之后到达，此时最后 ≤60ms 的 token 还在 buffer 里；
+ * 直接 resetTokenBuffer() 会把它们丢掉，正文看起来就是空的。
+ */
+function flushTokenBuffer(target: ChatMessageType): void {
+  if (tokenBuffer) {
+    target.content += tokenBuffer
+    tokenBuffer = ''
+  }
   if (flushTimer !== undefined) {
     clearTimeout(flushTimer)
     flushTimer = undefined
@@ -150,28 +172,42 @@ function stopTimer(): void {
   }
 }
 
+function hasArtifact(target: ChatMessageType, name: string): boolean {
+  if (target.artifacts.some((item) => item.name === name)) return true
+  return target.tools.some((step) => (step.artifacts ?? []).some((item) => item.name === name))
+}
+
 function applyEvent(target: ChatMessageType, event: StreamEvent): void {
   switch (event.type) {
+    case 'queued':
+      // 池满等待：只是提示，不改变消息状态机
+      target.queued = { waited: event.waited_s, inUse: event.in_use, max: event.max }
+      break
     case 'token':
+      target.queued = undefined
       pushToken(target, event.text)
       return
     case 'code':
       target.streamingCode = event.code
       break
     case 'tool_start':
-      // 工具调用前的"我先看看数据"属于过程旁白，最终消息不含它；
-      // 这里清掉，避免收尾时正文突然回退一截。
-      resetTokenBuffer()
-      target.content = ''
-      target.streamingCode = undefined
+      target.queued = undefined
+      // 模型调用工具前说的话要留住：直接清空会让"我先看下表结构"这类
+      // 过程说明凭空消失，用户会以为内容被下一次调用吞掉了。
+      // 先把缓冲刷进正文，再把这段话挂到即将插入的步骤上。
+      flushTokenBuffer(target)
       target.tools.push({
         id: event.id,
         name: event.name,
         code: event.code,
+        sql: event.sql,
         purpose: event.purpose,
         target: event.target,
+        narration: target.content.trim() || undefined,
         running: true,
       })
+      target.content = ''
+      target.streamingCode = undefined
       break
     case 'tool_end': {
       // 用 run_id 精确匹配：模型可能并行发起多个工具调用
@@ -181,21 +217,33 @@ function applyEvent(target: ChatMessageType, event: StreamEvent): void {
       if (step) {
         step.running = false
         step.summary = event.summary
+        step.output = event.output
         step.ok = event.ok
       }
       break
     }
-    case 'artifact':
-      // 即时推送与轮末补发可能重复，按 name 去重
-      if (!target.artifacts.some((item) => item.name === event.name)) {
-        target.artifacts.push({
-          name: event.name,
-          url: event.url,
-          size: event.size,
-          kind: event.kind as 'chart' | 'image' | 'file' | undefined,
-        })
+    case 'artifact': {
+      // 即时推送与轮末补发可能重复，按 name 去重（步骤内与底部兜底一起查）
+      if (hasArtifact(target, event.name)) break
+      const item: ArtifactItem = {
+        name: event.name,
+        url: event.url,
+        size: event.size,
+        kind: event.kind as 'chart' | 'image' | 'file' | undefined,
+      }
+      // 产物是"这次执行"的副产物：artifact 事件早于 tool_end 到达，
+      // 此刻还在跑的步骤就是它的生产者。挂到该步骤下，图便紧跟在
+      // "代码 → 输出"之后出现，而不是被后到的正文顶到消息最末尾。
+      const producer = [...target.tools].reverse().find((step) => step.running)
+      if (producer) {
+        if (!producer.artifacts) producer.artifacts = []
+        producer.artifacts.push(item)
+      } else {
+        // 轮末补发或找不到归属：仍落在消息底部，至少不会丢
+        target.artifacts.push(item)
       }
       break
+    }
     case 'message':
       // 以服务端的最终文本为准，冲掉流式期间可能累积的偏差
       resetTokenBuffer()
@@ -210,6 +258,7 @@ function applyEvent(target: ChatMessageType, event: StreamEvent): void {
       break
     case 'done':
       resetTokenBuffer()
+      target.queued = undefined
       target.executions = event.executions
       target.elapsed = event.elapsed_s
       break

@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 用户可能已在本机设置这些变量；按顺序回退，避免为了跑起来还要再导一遍 key。
@@ -70,17 +70,86 @@ class Settings(BaseSettings):
     pids_limit: int = Field(default=256, ge=32)
     cell_timeout_s: int = Field(default=90, ge=5, le=600, description="单次代码执行超时（秒）")
     session_ttl_s: int = Field(
-        default=3600, ge=60, description="容器最大存活时间，超时后 llm-sandbox 自动回收"
+        default=3600,
+        ge=60,
+        description="llm-sandbox 的会话计时器；仅 lease=None 的旧路径生效，池模式 attach 时固定传 None",
+    )
+
+    # ---------- 容器池 ----------
+    pool_enabled: bool = Field(
+        default=True, description="启用容器池（Web 模式）；置 0 回到一会话一容器的旧行为"
+    )
+    pool_size: int = Field(
+        default=12, ge=1, le=64, description="池中最多几个容器，约等于同时可执行的轮次数"
+    )
+    pool_prewarm: int = Field(
+        default=2, ge=0, le=64, description="启动时预热几个容器；开发机建议 0~2，生产可等于 pool_size"
+    )
+    pool_acquire_timeout_s: int = Field(
+        default=60, ge=1, le=300, description="池满时单次排队等待上限（秒）"
+    )
+    lease_idle_ttl_s: int = Field(
+        default=600, ge=30, description="会话空闲多久归还容器（归还后 Python 变量丢失）"
+    )
+    pool_reuse_limit: int = Field(
+        default=50,
+        ge=1,
+        description="复用模式下同一容器被租借多少次后销毁重建",
+    )
+    pool_reuse_containers: bool = Field(
+        default=False,
+        description=(
+            "容器是否跨会话复用。False（默认）= 租约结束即销毁，下一个会话拿到全新容器，"
+            "可写层不可能残留别人的数据；True = 复用但每次重启并清理（更快，适合单人使用）"
+        ),
     )
     max_output_chars: int = Field(default=8000, ge=1000, description="stdout/stderr 回显上限")
     max_artifact_mb: int = Field(default=5, ge=1, le=200, description="单个产物回传上限（MB）")
     max_charts_per_exec: int = Field(default=4, ge=1, le=12, description="单次执行最多接受几张交互图表")
 
+    # ---------- 技能 ----------
+    skills_enabled: bool = Field(
+        default=True,
+        description="启用技能机制（skills/<name>/SKILL.md）。目录为空时自动退化为不注册任何技能工具",
+    )
+    skills_dir: Path = Field(
+        default=Path("skills"),
+        description="技能根目录（相对路径按进程 cwd 解析）；缺失目录不报错，只是没有技能",
+    )
+    skills_match_limit: int = Field(
+        default=2, ge=1, le=8, description="每轮提问最多自动 pin 几个技能（关键词命中的确定性兜底）"
+    )
+
+    # ---------- ClickHouse 数据源 ----------
+    ch_enabled: bool = Field(
+        default=False,
+        description="启用 ClickHouse 数据源（会多注册 3 个 ch_* 工具）。不配就会话只有 3 个工具",
+    )
+    ch_host: str | None = Field(default=None, description="留空则回落 CLICKHOUSE_HOST")
+    ch_port: int | None = Field(default=None, ge=1, le=65535, description="HTTP 接口端口，留空回落 8123/8443")
+    ch_user: str | None = Field(default=None, description="留空则回落 CLICKHOUSE_USER 或 default")
+    ch_password: str | None = Field(default=None, description="留空则回落 CLICKHOUSE_PASSWORD；空密码也有效")
+    ch_database: str | None = Field(default=None, description="默认库，留空回落 CLICKHOUSE_DATABASE 或 default")
+    ch_secure: bool = Field(default=False, description="走 HTTPS（对应 8443 端口）")
+    ch_verify: bool = Field(default=True, description="校验 TLS 证书")
+    ch_connect_timeout_s: int = Field(default=10, ge=1, le=120)
+    ch_query_timeout_s: int = Field(default=30, ge=1, le=600, description="单条查询的服务端执行上限（秒）")
+    ch_max_rows: int = Field(default=200, ge=10, le=5000, description="ch_query 返回给模型的最大行数")
+    ch_max_chars: int = Field(default=6000, ge=500, description="ch_query 结果的字符上限")
+    ch_export_timeout_s: int = Field(default=180, ge=10, le=3600, description="导出 parquet 的总时限")
+    ch_export_max_rows: int = Field(default=1_000_000, ge=1000, description="单次导出最大行数")
+    ch_export_max_mb: int = Field(default=50, ge=1, le=500, description="单次导出文件大小上限（MB）")
+
     # ---------- 智能体 ----------
     max_steps: int = Field(default=40, ge=4, description="单轮对话内 LangGraph 最大节点步数")
     history_turns: int = Field(default=8, ge=1, description="发送给模型的历史轮数上限")
     max_upload_mb: int = Field(default=50, ge=1)
-    max_sessions: int = Field(default=3, ge=1, le=10, description="Web 模式同时保留的会话数")
+    max_sessions: int = Field(
+        default=100,
+        ge=1,
+        le=1000,
+        description="Web 模式注册的会话数上限；池化后会话不占容器，满则返回 429",
+    )
 
     # ---------- 路径 ----------
     data_dir: Path = Field(default=Path("data"), description="上传文件在本机的暂存目录")
@@ -91,6 +160,13 @@ class Settings(BaseSettings):
     def _require_provider_prefix(cls, value: str) -> str:
         # init_chat_model 需要 "provider:model" 形式；只写模型名时按 OpenAI 兼容处理。
         return value if ":" in value else f"openai:{value}"
+
+    @field_validator("pool_prewarm")
+    @classmethod
+    def _clamp_prewarm(cls, value: int, info: ValidationInfo) -> int:
+        # 上游 PoolConfig 在 min_pool_size > max_pool_size 时直接抛 ValueError，这里先夹住
+        limit = info.data.get("pool_size")
+        return min(value, limit) if isinstance(limit, int) else value
 
     def resolve_api_key(self) -> str | None:
         """优先使用显式配置，其次按常见环境变量回退。"""
@@ -105,6 +181,12 @@ class Settings(BaseSettings):
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
+
+    def ch_config(self) -> Any:
+        """ClickHouse 连接参数（延迟导入，未启用时不加载 driver）。"""
+        from .clickhouse.config import resolve_config
+
+        return resolve_config(self)
 
 
 def load_settings(**overrides: object) -> Settings:

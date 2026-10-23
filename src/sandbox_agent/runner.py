@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,7 +19,38 @@ from langchain_core.messages import HumanMessage
 
 from .agent import normalize_content, trim_turns
 from .errors import explain_model_error
+from .sandbox.pool import LeaseTimeout
+from .sandbox.runtime import SandboxUnavailable
 from .session import Session
+from .skills import match_skills, scan_skills
+
+
+def _is_pinned_skill(message: Any) -> bool:
+    """``SkillsMiddleware`` 的 pinned 正文是以 HumanMessage 形式插进对话的。
+
+    这类消息只服务于"本轮把口径喂给模型"，不该沉淀进历史——否则每轮一份，
+    几轮就把上下文占满，而且模型会看到重复三遍的同一段说明。
+    """
+    kwargs = getattr(message, "additional_kwargs", None) or {}
+    return kwargs.get("lc_source") == "pinned_skill"
+
+
+def skills_to_pin(session: Session, question: str) -> list[str]:
+    """关键词命中就先 pin 一次，作为"固定口径一定进上下文"的确定性兜底。
+
+    没命中也不报错：技能索引仍写在系统提示里，模型自己读全文的路始终有效。
+    每个技能每个会话只 pin 一次，之后靠留在历史里的那份正文。
+    """
+    settings = session.settings
+    if not settings.skills_enabled:
+        return []
+    skills = scan_skills(settings)
+    if not skills:
+        return []
+    hits = match_skills(question, skills, limit=settings.skills_match_limit)
+    fresh = [skill.name for skill in hits if skill.name not in session.pinned_skills]
+    session.pinned_skills.update(fresh)
+    return fresh
 
 
 @dataclass(slots=True)
@@ -52,10 +83,27 @@ def execute_turn(
     question: str,
     *,
     callbacks: Sequence[BaseCallbackHandler] | None = None,
+    on_wait: Callable[[Any], None] | None = None,
 ) -> TurnOutcome:
+    # 先确保有容器：池可能满，排队发生在写历史之前，避免把半截问题留在 context 里
+    queued_at = time.perf_counter()
+    try:
+        session.ensure_runtime(on_wait=on_wait)
+    except (SandboxUnavailable, LeaseTimeout) as exc:
+        return TurnOutcome(
+            error=f"沙箱不可用：{exc}",
+            hint="稍后重试；若持续出现，检查 Docker 是否运行，并看 /api/health 的 pool 指标。",
+            elapsed_s=round(time.perf_counter() - queued_at, 2),
+        )
+
     note = session.attachment_note()
     history.append(HumanMessage(content=(note + question) if note else question))
     trimmed = trim_turns(history, session.settings.history_turns)
+
+    payload: dict[str, Any] = {"messages": trimmed}
+    pinned = skills_to_pin(session, question)
+    if pinned:
+        payload["pinned_skills"] = pinned
 
     executions_before = int(session.runtime.stats["executions"])
     artifacts_before = snapshot_artifacts(session)
@@ -66,7 +114,7 @@ def execute_turn(
 
     try:
         result = agent.invoke(
-            {"messages": trimmed},
+            payload,
             config={
                 "recursion_limit": session.settings.max_steps,
                 "callbacks": list(callbacks or []),
@@ -86,7 +134,7 @@ def execute_turn(
         )
 
     messages = result.get("messages", [])
-    history.extend(messages[len(trimmed) :])
+    history.extend(message for message in messages[len(trimmed) :] if not _is_pinned_skill(message))
 
     answer = ""
     for message in reversed(messages):
