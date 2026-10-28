@@ -68,14 +68,20 @@ def test_points_per_series_limit() -> None:
 
 
 def test_total_points_limit() -> None:
+    categories = [str(i) for i in range(500)]
     series = [{"type": "line", "name": f"s{i}", "data": [1] * 500} for i in range(5)]
     with pytest.raises(ChartSpecError) as excinfo:
-        validate_spec(base_spec(series=series))
+        validate_spec(base_spec(series=series, xAxis={"type": "category", "data": categories}))
     assert "2000" in excinfo.value.as_feedback()
 
 
 def test_nan_becomes_null_and_bool_rejected() -> None:
-    spec = validate_spec(base_spec(series=[{"type": "line", "name": "a", "data": [1.0, float("nan"), float("inf")]}]))
+    spec = validate_spec(
+        base_spec(
+            xAxis={"type": "category", "data": ["a", "b", "c"]},
+            series=[{"type": "line", "name": "a", "data": [1.0, float("nan"), float("inf")]}],
+        )
+    )
     assert spec["series"][0]["data"] == [1.0, None, None]
 
     with pytest.raises(ChartSpecError):
@@ -165,3 +171,145 @@ def test_load_chart_reports_bad_json(tmp_path: Path) -> None:
     with pytest.raises(ChartSpecError) as excinfo:
         load_chart(path)
     assert "合法 JSON" in excinfo.value.as_feedback()
+
+
+def test_horizontal_bar_uses_y_category_and_inverse() -> None:
+    spec = validate_spec(
+        base_spec(
+            xAxis={"type": "value", "name": "万元"},
+            yAxis={"type": "category", "data": ["华东", "华南", "华北"]},
+            series=[{"type": "bar", "name": "销售额", "data": [9, 7, 5]}],
+        )
+    )
+    option = build_option(spec)
+    assert option["xAxis"]["type"] == "value"
+    assert option["yAxis"]["type"] == "category"
+    assert option["yAxis"]["inverse"] is True
+    assert option["yAxis"]["data"] == ["华东", "华南", "华北"]
+
+
+def test_time_axis_uses_pairs_and_no_data() -> None:
+    spec = validate_spec(
+        base_spec(
+            xAxis={"type": "time"},
+            yAxis={"name": "小时"},
+            series=[
+                {
+                    "type": "line",
+                    "name": "加班",
+                    "data": [["2024-01-05", 12], ["2024-03-18", 20]],
+                }
+            ],
+        )
+    )
+    option = build_option(spec)
+    assert option["xAxis"]["type"] == "time"
+    assert "data" not in option["xAxis"]
+    assert option["series"][0]["data"] == [["2024-01-05", 12], ["2024-03-18", 20]]
+    assert option["series"][0]["connectNulls"] is False
+
+
+def test_scatter_requires_value_axes_and_pairs() -> None:
+    spec = validate_spec(
+        base_spec(
+            xAxis={"type": "value", "name": "投入"},
+            yAxis={"type": "value", "name": "产出"},
+            series=[{"type": "scatter", "name": "门店A", "data": [[8, 82], [10, 85]]}],
+        )
+    )
+    option = build_option(spec)
+    assert option["xAxis"]["type"] == "value"
+    assert option["series"][0]["data"] == [[8, 82], [10, 85]]
+
+    with pytest.raises(ChartSpecError):
+        validate_spec(
+            base_spec(
+                xAxis={"type": "value"},
+                yAxis={"type": "value"},
+                series=[{"type": "scatter", "name": "a", "data": [1, 2]}],
+            )
+        )
+
+
+def test_radar_funnel_gauge_build_options() -> None:
+    radar = validate_spec(
+        base_spec(
+            xAxis={"type": "category", "data": ["技能", "沟通", "交付", "学习"]},
+            yAxis=None,
+            series=[{"type": "radar", "name": "张三", "data": [80, 70, 90, 85]}],
+        )
+    )
+    radar_option = build_option(radar)
+    assert radar_option["series"][0]["type"] == "radar"
+    assert len(radar_option["radar"]["indicator"]) == 4
+    assert radar_option["radar"]["indicator"][0]["max"] >= 80
+
+    funnel = validate_spec(
+        base_spec(
+            xAxis=None,
+            yAxis=None,
+            series=[
+                {
+                    "type": "funnel",
+                    "name": "人数",
+                    "data": [{"name": "曝光", "value": 1000}, {"name": "点击", "value": 320}],
+                }
+            ],
+        )
+    )
+    funnel_option = build_option(funnel)
+    assert funnel_option["series"][0]["type"] == "funnel"
+    assert funnel_option["series"][0]["sort"] == "none"
+
+    gauge = validate_spec(
+        base_spec(
+            xAxis=None,
+            yAxis=None,
+            series=[{"type": "gauge", "name": "完成率", "data": [{"name": "季度目标", "value": 72}]}],
+        )
+    )
+    gauge_option = build_option(gauge)
+    assert gauge_option["series"][0]["detail"]["formatter"] == "{value}%"
+    assert gauge_option["series"][0]["max"] == 100
+
+
+def test_bar_line_combo_still_supported() -> None:
+    """历史 latency 报告用柱线组合；技能集成不能把已有产物挡在门外。"""
+    spec = validate_spec(
+        base_spec(
+            series=[
+                {"type": "bar", "name": "次数", "data": [442, 259, 285]},
+                {"type": "line", "name": "占比%", "data": [44.8, 26.3, 28.9], "smooth": True},
+            ],
+            xAxis={"type": "category", "data": ["a", "b", "c"]},
+        )
+    )
+    assert spec["kind"] == "combo"
+    option = build_option(spec)
+    assert [item["type"] for item in option["series"]] == ["bar", "line"]
+    assert option["series"][1]["smooth"] is True
+    assert option["xAxis"]["boundaryGap"] is True
+
+
+def test_time_axis_rejects_mixed_series() -> None:
+    with pytest.raises(ChartSpecError):
+        validate_spec(
+            base_spec(
+                xAxis={"type": "time"},
+                series=[
+                    {"type": "line", "name": "a", "data": [["2024-01-01", 1]]},
+                    {"type": "bar", "name": "b", "data": [["2024-01-01", 2]]},
+                ],
+            )
+        )
+
+
+def test_gauge_rejects_out_of_range() -> None:
+    with pytest.raises(ChartSpecError):
+        validate_spec(
+            base_spec(
+                xAxis=None,
+                yAxis=None,
+                series=[{"type": "gauge", "name": "完成率", "data": [{"name": "目标", "value": 128}]}],
+            )
+        )

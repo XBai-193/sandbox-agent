@@ -1,0 +1,10 @@
+{
+  "title": "转化漏斗",
+  "source": "funnel.csv · n=1440",
+  "categories": ["曝光", "点击", "下单", "支付"],
+  "series": [
+    { "name": "人数", "data": [1000, 320, 80, 40] }
+  ],
+  "chartType": "funnel",
+  "unit": "人"
+}

@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
 import sys
@@ -165,7 +166,17 @@ def _truthy(value: Any) -> bool:
 
 
 def _read_frame(path: Path):
-    import pandas as pd  # 只在真正读表时导入，纯 JSON 场景不需要
+    try:
+        import pandas as pd  # 只在真正读表时导入，纯 JSON 场景不需要
+    except ModuleNotFoundError as exc:
+        # 搬到别的 Agent 时最常卡在这里：宿主默认 python 往往没装 pandas
+        raise SystemExit(
+            "读取 xlsx / csv / parquet 需要 pandas，当前 Python 没装。\n"
+            "  解决一：换用装了依赖的解释器，例如 .venv/Scripts/python.exe（Windows）\n"
+            "          或 .venv/bin/python（macOS/Linux），也可 uv run python\n"
+            "  解决二：pip install pandas openpyxl（读 parquet 另需 pyarrow）\n"
+            "  注意：纯 JSON 输入不需要 pandas，当前解释器可以直接跑。"
+        ) from exc
 
     suffix = path.suffix.lower()
     if suffix in {".xlsx", ".xls"}:
@@ -401,58 +412,117 @@ def _secs(ms: float) -> str:
     return f"{ms / 1000.0:.1f}s"
 
 
-def build_chart_specs(stats: Stats, source: str) -> dict[str, dict[str, Any]]:
-    """三张图。顶层字段只能有 schema/title/subtitle/xAxis/yAxis/series/source 七个。"""
-    top_cause = stats.causes[0] if stats.causes else ("search", 0, 0.0)
-    pie = {
-        "schema": 1,
-        "title": "接入成功率",
-        "subtitle": f"尝试 {stats.attempt} 次 · 成功 {stats.success} 次 · 失败 {stats.fail} 次 · {stats.rate}%",
-        "series": [
-            {
-                "type": "pie",
-                "name": "接入结果",
-                "data": [
-                    {"name": "成功", "value": stats.success},
-                    {"name": "失败", "value": stats.fail},
-                ],
-            }
-        ],
-        "source": source,
-    }
-    dist = {
-        "schema": 1,
-        "title": "接入时延分布",
-        "subtitle": f"成功接入 {stats.success} 次 · 柱=次数，折线=占比% · 平均 {stats.avg_s}s",
-        "xAxis": {"type": "category", "name": "时延档位", "data": list(TIER_LABELS)},
-        "yAxis": {"name": "次数 / 占比%"},
-        "series": [
-            {"type": "bar", "name": "次数", "data": stats.tiers},
-            {"type": "line", "name": "占比%", "data": stats.tier_pcts, "smooth": True},
-        ],
-        "source": source,
-    }
-    cause = {
-        "schema": 1,
-        "title": "高时延(>15s)主因分布",
-        "subtitle": (
-            f"高时延 {stats.high} 次 · 柱=次数，折线=占比% · "
-            f"基准={'固定阈值' if stats.degraded < 0 else '各阶段P50'}"
-        ),
-        "xAxis": {
-            "type": "category",
-            "name": "主因阶段",
-            "data": [STAGE_LABELS[name] for name, _, _ in stats.causes],
+def build_chart_requests(stats: Stats, source: str) -> dict[str, dict[str, Any]]:
+    """三张图的**技能请求**。图表口径与排版交给 ai-to-echarts，脚本不手写 spec。"""
+    dist_subtitle = (
+        f"成功接入 {stats.success} 次 · 柱=次数，折线=占比% · 平均 {stats.avg_s}s"
+    )
+    cause_subtitle = (
+        f"高时延 {stats.high} 次 · 柱=次数，折线=占比% · "
+        f"基准={'固定阈值' if stats.degraded < 0 else '各阶段P50'}"
+    )
+    return {
+        "access_success_pie": {
+            "title": "接入成功率",
+            "subtitle": (
+                f"尝试 {stats.attempt} 次 · 成功 {stats.success} 次 · 失败 {stats.fail} 次 · "
+                f"{stats.rate}%"
+            ),
+            "source": source,
+            "chartType": "pie",
+            "categories": ["成功", "失败"],
+            "series": [{"name": "接入结果", "data": [stats.success, stats.fail]}],
         },
-        "yAxis": {"name": "次数 / 占比%"},
-        "series": [
-            {"type": "bar", "name": "次数", "data": [count for _, count, _ in stats.causes]},
-            {"type": "line", "name": "占比%", "data": [rate for _, _, rate in stats.causes], "smooth": True},
-        ],
-        "source": source,
+        "latency_dist": {
+            "title": "接入时延分布",
+            "subtitle": dist_subtitle,
+            "source": source,
+            "chartType": "combo",
+            "categories": list(TIER_LABELS),
+            "axisNames": {"x": "时延档位"},
+            "unit": "次数 / 占比%",
+            "series": [
+                {"name": "次数", "type": "bar", "data": list(stats.tiers)},
+                {"name": "占比%", "type": "line", "data": list(stats.tier_pcts), "smooth": True},
+            ],
+        },
+        "latency_cause": {
+            "title": "高时延(>15s)主因分布",
+            "subtitle": cause_subtitle,
+            "source": source,
+            "chartType": "combo",
+            "categories": [STAGE_LABELS[name] for name, _, _ in stats.causes],
+            "axisNames": {"x": "主因阶段"},
+            "unit": "次数 / 占比%",
+            "series": [
+                {"name": "次数", "type": "bar", "data": [count for _, count, _ in stats.causes]},
+                {
+                    "name": "占比%",
+                    "type": "line",
+                    "data": [rate for _, _, rate in stats.causes],
+                    "smooth": True,
+                },
+            ],
+        },
     }
-    assert top_cause  # 仅为可读性保留：主因在正文里用到
-    return {"access_success_pie": pie, "latency_dist": dist, "latency_cause": cause}
+
+
+_CHART_COMPILER: Any | None = None
+
+
+def _load_chart_compiler() -> Any:
+    """加载同级 ai-to-echarts 的编译器。
+
+    `--emit spec` 现在由 ai-to-echarts 统一编译；两份技能必须安装在同一父目录
+    （sandbox-agent 的 `/sandbox/skills/`、WorkBuddy 的 `.workbuddy/skills/` 都满足）。
+    这里用 in-process import，而不是起子进程：容器禁止 subprocess。
+    """
+    global _CHART_COMPILER
+    if _CHART_COMPILER is not None:
+        return _CHART_COMPILER
+
+    path = Path(__file__).resolve().parents[2] / "ai-to-echarts" / "scripts" / "chart.py"
+    if not path.is_file():
+        raise SystemExit(
+            "找不到 ai-to-echarts 编译器：\n"
+            f"  期望路径：{path}\n"
+            "  --emit spec 需要与 access-latency-report 同级安装 ai-to-echarts；\n"
+            "  只想要单文件 HTML 时请改用 --emit offline。"
+        )
+
+    module_name = "ai_to_echarts_chart_for_latency"
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"无法加载 ai-to-echarts 编译器：{path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:  # 依赖技能坏了要能自解释
+        raise SystemExit(f"加载 ai-to-echarts 失败：{type(exc).__name__}: {exc}") from exc
+    finally:
+        sys.dont_write_bytecode = previous
+    _CHART_COMPILER = module
+    return module
+
+
+def build_chart_specs(stats: Stats, source: str) -> dict[str, dict[str, Any]]:
+    """三张图的受限 spec，全部由 ai-to-echarts 的 `compile_request` 生成。"""
+    compiler = _load_chart_compiler()
+    requests = build_chart_requests(stats, source)
+    kinds = " / ".join(request["chartType"] for request in requests.values())
+    # 显式打印，方便在 run_skill_script 的 stdout 里确认没有绕过图表技能
+    print(f"[access-latency-report] 图表编译：ai-to-echarts（{kinds}）")
+    specs: dict[str, dict[str, Any]] = {}
+    for name, request in requests.items():
+        try:
+            spec, _ = compiler.compile_request(request)
+        except compiler.CompileError as exc:
+            raise SystemExit(f"ai-to-echarts 编译失败（{name}）：{exc.as_text()}") from exc
+        specs[name] = spec
+    return specs
 
 
 def build_report(
@@ -566,6 +636,357 @@ def write_specs(specs: dict[str, dict[str, Any]], directory: Path) -> list[Path]
         path.write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
         written.append(path)
     return written
+
+
+# --------------------------------------------------------------------------- 离线 SVG
+
+# 为什么还要一套 SVG：`--emit html` 的图靠 ECharts CDN，目标环境断网就是一片空白。
+# 这套渲染器只用标准库算坐标，产物是**没有任何 <script>** 的单文件 HTML，
+# 拷到任何机器双击都能看——这是本技能能"原样搬去别的 Agent"的前提。
+SVG_PALETTE = ("#5b8cff", "#4dc9a0", "#e5a06a", "#c792ea", "#9ecb8a", "#e06c75", "#56b6c2")
+SVG_TEXT = "#e7ebf2"
+SVG_MUTED = "#8b94a7"
+SVG_GRID = "#232a36"
+SVG_BG = "#141821"
+SVG_BORDER = "#2a3140"
+
+
+def _esc(text: Any) -> str:
+    return (
+        str(text)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def _svg_pie(
+    slices: Sequence[tuple[str, float]],
+    *,
+    title: str,
+    subtitle: str,
+    width: int = 560,
+    height: int = 300,
+) -> str:
+    """环形图。两三个扇区足够，不追求通用。"""
+    total = sum(value for _, value in slices) or 1.0
+    cx, cy, outer, inner = width * 0.34, height * 0.55, min(width, height) * 0.30, min(width, height) * 0.17
+    # 成功=蓝、失败=红：语义要一眼看懂，别用绿色表示失败
+    colors = (SVG_PALETTE[0], SVG_PALETTE[5], SVG_PALETTE[2], SVG_PALETTE[3])
+    parts = [
+        f'<svg viewBox="0 0 {width} {height}" width="100%" height="{height}" role="img" '
+        f'xmlns="http://www.w3.org/2000/svg">',
+        f'<text x="0" y="16" fill="{SVG_TEXT}" font-size="13" font-weight="600">{_esc(title)}</text>',
+        f'<text x="0" y="34" fill="{SVG_MUTED}" font-size="11">{_esc(subtitle)}</text>',
+    ]
+
+    angle = -90.0
+    for index, (_label, value) in enumerate(slices):
+        if value <= 0:
+            continue
+        sweep = 360.0 * value / total
+        start, end = angle, angle + sweep
+        angle = end
+        color = colors[index % len(colors)]
+        if sweep >= 359.99:  # 整圆无法用单段弧表达，用两个半圆
+            parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{outer:.1f}" fill="{color}" />')
+        else:
+            x1, y1 = _polar(cx, cy, outer, start)
+            x2, y2 = _polar(cx, cy, outer, end)
+            large = 1 if sweep > 180 else 0
+            parts.append(
+                f'<path d="M {cx:.1f} {cy:.1f} L {x1:.2f} {y1:.2f} '
+                f'A {outer:.1f} {outer:.1f} 0 {large} 1 {x2:.2f} {y2:.2f} Z" fill="{color}" />'
+            )
+        pct = 100.0 * value / total
+        mid = start + sweep / 2
+        tx, ty = _polar(cx, cy, outer * 0.78, mid)
+        # 第一个扇区的占比已经写在圆心，扇区内再标一次就是重复；太小的扇区也不标，免得压字
+        if pct >= 8 and index > 0:
+            parts.append(
+                f'<text x="{tx:.1f}" y="{ty:.1f}" fill="#0d1117" font-size="11" font-weight="600" '
+                f'text-anchor="middle">{pct:.1f}%</text>'
+            )
+
+    parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{inner:.1f}" fill="{SVG_BG}" />')
+    parts.append(
+        f'<text x="{cx:.1f}" y="{cy - 2:.1f}" fill="{SVG_TEXT}" font-size="15" font-weight="600" '
+        f'text-anchor="middle">{slices[0][1] / total * 100:.1f}%</text>'
+    )
+    parts.append(
+        f'<text x="{cx:.1f}" y="{cy + 16:.1f}" fill="{SVG_MUTED}" font-size="10" '
+        f'text-anchor="middle">{_esc(slices[0][0])}</text>'
+    )
+
+    for index, (label, value) in enumerate(slices):
+        ly = height * 0.38 + index * 26
+        color = colors[index % len(colors)]
+        parts.append(f'<rect x="{width * 0.66:.1f}" y="{ly - 8:.1f}" width="9" height="9" rx="2" fill="{color}" />')
+        parts.append(
+            f'<text x="{width * 0.66 + 16:.1f}" y="{ly:.1f}" fill="{SVG_MUTED}" font-size="11">'
+            f"{_esc(label)} {int(value)}（{100.0 * value / total:.1f}%）</text>"
+        )
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _polar(cx: float, cy: float, radius: float, degrees: float) -> tuple[float, float]:
+    radians = degrees * 3.141592653589793 / 180.0
+    return cx + radius * _cos(radians), cy + radius * _sin(radians)
+
+
+def _cos(value: float) -> float:
+    import math
+
+    return math.cos(value)
+
+
+def _sin(value: float) -> float:
+    import math
+
+    return math.sin(value)
+
+
+def _nice_max(value: float) -> float:
+    """把轴顶取成 1/2/2.5/5 × 10^n 这种"好看"的数，刻度才不会出现 495/371 这种。
+
+    442 → 500，285 → 300，9 → 10。留白由调用方另外乘 1.12 保证。
+    """
+    if value <= 0:
+        return 1.0
+    magnitude = 10 ** int(_floor_log10(value))
+    for factor in (1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0):
+        candidate = magnitude * factor
+        if candidate >= value:
+            return candidate
+    return magnitude * 10.0
+
+
+def _floor_log10(value: float) -> float:
+    import math
+
+    return math.floor(math.log10(value))
+
+
+def _svg_combo(
+    categories: Sequence[str],
+    counts: Sequence[float],
+    rates: Sequence[float],
+    *,
+    title: str,
+    subtitle: str,
+    width: int = 720,
+    height: int = 320,
+) -> str:
+    """柱（次数，左轴）+ 折线（占比%，右轴）。
+
+    左轴按 count 归一，右轴按 rate 归一——两轴各自独立缩放，视觉上同高，
+    所以坐标轴必须各自标刻度，否则读者会把两条曲线直接比高低。
+    """
+    left, right, top, bottom = 52, 46, 58, 44
+    plot_w, plot_h = width - left - right, height - top - bottom
+    # 轴顶取"好看"的数并留 12% 余量：否则最大值那根柱子会顶到边框，视觉上像被裁掉
+    max_count = _nice_max(max(counts) if counts else 1.0) * 1.12
+    max_rate = _nice_max(max(rates) if rates else 100.0) * 1.12
+    step = plot_w / max(len(categories), 1)
+
+    parts = [
+        f'<svg viewBox="0 0 {width} {height}" width="100%" height="{height}" role="img" '
+        f'xmlns="http://www.w3.org/2000/svg">',
+        f'<text x="0" y="16" fill="{SVG_TEXT}" font-size="13" font-weight="600">{_esc(title)}</text>',
+        f'<text x="0" y="34" fill="{SVG_MUTED}" font-size="11">{_esc(subtitle)}</text>',
+    ]
+
+    for tick in range(5):
+        y = top + plot_h * tick / 4
+        parts.append(
+            f'<line x1="{left}" y1="{y:.1f}" x2="{width - right}" y2="{y:.1f}" '
+            f'stroke="{SVG_GRID}" stroke-dasharray="3 3" />'
+        )
+        parts.append(
+            f'<text x="{left - 8}" y="{y + 4:.1f}" fill="{SVG_MUTED}" font-size="10" text-anchor="end">'
+            f"{max_count * (4 - tick) / 4:.0f}</text>"
+        )
+        parts.append(
+            f'<text x="{width - right + 8}" y="{y + 4:.1f}" fill="{SVG_MUTED}" font-size="10">'
+            f"{max_rate * (4 - tick) / 4:.0f}%</text>"
+        )
+
+    bar_w = min(step * 0.46, 42)
+    points: list[tuple[float, float]] = []
+    for index, category in enumerate(categories):
+        cx = left + step * (index + 0.5)
+        count = counts[index] if index < len(counts) else 0
+        rate = rates[index] if index < len(rates) else 0.0
+        bar_h = plot_h * count / max_count
+        parts.append(
+            f'<rect x="{cx - bar_w / 2:.1f}" y="{top + plot_h - bar_h:.1f}" width="{bar_w:.1f}" '
+            f'height="{bar_h:.1f}" rx="3" fill="{SVG_PALETTE[0]}" />'
+        )
+        parts.append(
+            f'<text x="{cx:.1f}" y="{top + plot_h - bar_h - 6:.1f}" fill="{SVG_TEXT}" font-size="10" '
+            f'text-anchor="middle">{int(count)}</text>'
+        )
+        parts.append(
+            f'<text x="{cx:.1f}" y="{height - 22}" fill="{SVG_MUTED}" font-size="10.5" '
+            f'text-anchor="middle">{_esc(category)}</text>'
+        )
+        points.append((cx, top + plot_h - plot_h * rate / max_rate))
+
+    if len(points) > 1:
+        path = " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
+        parts.append(
+            f'<polyline points="{path}" fill="none" stroke="{SVG_PALETTE[2]}" stroke-width="2" '
+            f'stroke-linejoin="round" />'
+        )
+    for (px, py), rate in zip(points, rates, strict=False):
+        parts.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="3.4" fill="{SVG_PALETTE[2]}" />')
+        parts.append(
+            f'<text x="{px:.1f}" y="{py - 8:.1f}" fill="{SVG_PALETTE[2]}" font-size="10" '
+            f'text-anchor="middle">{rate:.1f}%</text>'
+        )
+
+    legend_y = height - 4
+    parts.append(f'<rect x="{left}" y="{legend_y - 9}" width="9" height="9" rx="2" fill="{SVG_PALETTE[0]}" />')
+    parts.append(f'<text x="{left + 15}" y="{legend_y}" fill="{SVG_MUTED}" font-size="10">次数（左轴）</text>')
+    parts.append(f'<rect x="{left + 92}" y="{legend_y - 9}" width="9" height="9" rx="2" fill="{SVG_PALETTE[2]}" />')
+    parts.append(f'<text x="{left + 107}" y="{legend_y}" fill="{SVG_MUTED}" font-size="10">占比%（右轴）</text>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+OFFLINE_TEMPLATE = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{title}</title>
+<style>
+  :root {{ --bg:#0d1117; --panel:#141821; --border:#2a3140; --text:#e7ebf2; --muted:#8b94a7; --accent:#5b8cff; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin:0; padding:32px 20px 64px; background:var(--bg); color:var(--text);
+         font:14px/1.7 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif; }}
+  .wrap {{ max-width:960px; margin:0 auto; }}
+  h1 {{ font-size:22px; margin:0 0 6px; }}
+  .meta {{ color:var(--muted); font-size:12px; margin-bottom:28px; }}
+  section {{ background:var(--panel); border:1px solid var(--border); border-radius:10px;
+             padding:20px 22px; margin-bottom:18px; }}
+  h2 {{ font-size:15px; margin:0 0 14px; color:var(--accent); }}
+  .lead {{ margin:0 0 14px; }}
+  table {{ width:100%; border-collapse:collapse; margin:10px 0 4px; font-size:13px; }}
+  th,td {{ text-align:left; padding:7px 10px; border-bottom:1px solid var(--border); }}
+  th {{ color:var(--muted); font-weight:500; }}
+  td:not(:first-child) {{ font-variant-numeric:tabular-nums; }}
+  .chart {{ margin-top:10px; }}
+  .rule {{ background:#11151d; border-left:3px solid var(--accent); padding:12px 14px;
+           border-radius:0 6px 6px 0; color:var(--muted); font-size:13px; }}
+  .rule b {{ color:var(--text); }}
+  ul {{ margin:8px 0 0; padding-left:20px; color:var(--muted); font-size:13px; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>{title}</h1>
+  <div class="meta">数据源：{source} · 生成于 {generated} · 图表为内联 SVG，无外部依赖</div>
+
+  <section>
+    <h2>一、接入统计</h2>
+    <p class="lead">尝试接入 <b>{attempt}</b> 次，成功 <b>{success}</b> 次，失败 <b>{fail}</b> 次，成功率 <b>{rate}%</b>。</p>
+    <table><tr><th>指标</th><th>数值</th></tr>
+      <tr><td>尝试接入次数</td><td>{attempt}</td></tr>
+      <tr><td>成功次数</td><td>{success}</td></tr>
+      <tr><td>失败次数</td><td>{fail}</td></tr>
+      <tr><td>接入成功率</td><td>{rate}%</td></tr>
+    </table>
+    <div class="chart">{pie_svg}</div>
+  </section>
+
+  <section>
+    <h2>二、接入时延统计</h2>
+    <p class="lead">时延达标（≤15s）<b>{t1}</b> 次（{p1}%），高时延（15-50s] <b>{t2}</b> 次（{p2}%），
+      超高时延（&gt;50s）<b>{t3}</b> 次（{p3}%），平均时延 <b>{avg}s</b>。</p>
+    <table><tr><th>档位</th><th>次数</th><th>占比</th></tr>
+      <tr><td>达标（≤15s）</td><td>{t1}</td><td>{p1}%</td></tr>
+      <tr><td>高（15-50s]</td><td>{t2}</td><td>{p2}%</td></tr>
+      <tr><td>超高（&gt;50s）</td><td>{t3}</td><td>{p3}%</td></tr>
+      <tr><td>合计</td><td>{success}</td><td>100.0%</td></tr>
+    </table>
+    <div class="chart">{dist_svg}</div>
+  </section>
+
+  <section>
+    <h2>三、高时延（&gt;15s）原因分析</h2>
+    <p class="lead">高时延共 <b>{high}</b> 次，占成功接入 <b>{highpct}%</b>；占比最高的阶段是
+      <b>{topname}</b>（{toppct}%）。</p>
+    <table><tr><th>主因阶段</th><th>次数</th><th>占比</th></tr>{causerows}
+      <tr><td>合计</td><td>{high}</td><td>100.0%</td></tr>
+    </table>
+    <div class="chart">{cause_svg}</div>
+    <p class="rule"><b>主因判定规则</b>：当接入总时延超过 15 秒时，逐阶段比对各阶段是否超出该阶段的
+      时延基准；对超出基准的阶段计算「时延超出基准值的比例」=(阶段时延−基准)/基准，
+      取超出比例最大的阶段作为本次高时延的主因。<br />本次基准：{baseline_label}（{base_text}）。</p>
+  </section>
+
+  <section>
+    <h2>四、口径说明</h2>
+    <ul>{notes}</ul>
+  </section>
+</div>
+</body>
+</html>
+"""
+
+
+def write_offline_html(stats: Stats, path: Path, *, title: str, source: str, notes: list[str]) -> Path:
+    """生成零依赖单文件 HTML：图表是内联 SVG，断网/无 JS 都能看。"""
+    top = stats.causes[0] if stats.causes else ("search", 0, 0.0)
+    baseline_label = "固定阈值" if stats.baselines == STAGE_FIXED_MS else "各阶段时延中位数（P50）"
+    base_text = "、".join(f"{STAGE_LABELS[name]} {_secs(stats.baselines[name])}" for name in STAGES)
+    rows = "".join(
+        f"<tr><td>{STAGE_LABELS[name]}</td><td>{count}</td><td>{rate}%</td></tr>"
+        for name, count, rate in stats.causes
+    )
+    html = OFFLINE_TEMPLATE.format(
+        title=_esc(title),
+        source=_esc(source),
+        generated=f"{datetime.now():%Y-%m-%d %H:%M}",
+        attempt=stats.attempt,
+        success=stats.success,
+        fail=stats.fail,
+        rate=stats.rate,
+        t1=stats.tiers[0], t2=stats.tiers[1], t3=stats.tiers[2],
+        p1=stats.tier_pcts[0], p2=stats.tier_pcts[1], p3=stats.tier_pcts[2],
+        avg=stats.avg_s,
+        high=stats.high, highpct=stats.high_pct,
+        topname=STAGE_LABELS[top[0]], toppct=top[2],
+        causerows=rows,
+        baseline_label=baseline_label,
+        base_text=base_text,
+        notes="".join(f"<li>{_esc(note)}</li>" for note in notes),
+        pie_svg=_svg_pie(
+            [("成功", float(stats.success)), ("失败", float(stats.fail))],
+            title="接入成功率",
+            subtitle=f"尝试 {stats.attempt} 次 · 成功 {stats.success} 次 · 失败 {stats.fail} 次",
+        ),
+        dist_svg=_svg_combo(
+            list(TIER_LABELS),
+            [float(value) for value in stats.tiers],
+            [float(value) for value in stats.tier_pcts],
+            title="接入时延分布",
+            subtitle=f"成功接入 {stats.success} 次 · 柱=次数，折线=占比% · 平均 {stats.avg_s}s",
+        ),
+        cause_svg=_svg_combo(
+            [STAGE_LABELS[name] for name, _, _ in stats.causes],
+            [float(count) for _, count, _ in stats.causes],
+            [float(rate) for _, _, rate in stats.causes],
+            title="高时延(>15s)主因分布",
+            subtitle=f"高时延 {stats.high} 次 · 柱=次数，折线=占比%",
+        ),
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(html, encoding="utf-8")
+    return path
 
 
 HTML_TEMPLATE = """<!DOCTYPE html>
@@ -728,10 +1149,14 @@ def write_html(stats: Stats, path: Path, *, title: str, source: str, notes: list
 def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="接入时延分析报告生成器")
     parser.add_argument("--input", nargs="+", required=True, help="xlsx / json / csv / parquet，可多个")
-    parser.add_argument("--emit", choices=("spec", "html", "both"), default="spec")
+    parser.add_argument("--emit", choices=("spec", "html", "offline", "both"), default="spec")
     parser.add_argument("--spec-dir", default="/sandbox/out", help="chart.json 输出目录")
     parser.add_argument("--md", default="", help="Markdown 报告输出路径（空则不写）")
-    parser.add_argument("--out", default="", help="HTML 报告输出路径（--emit html/both 时必填）")
+    parser.add_argument(
+        "--out",
+        default="",
+        help="HTML 输出路径（--emit html/offline/both 时必填）",
+    )
     parser.add_argument("--title", default="接入时延分析", help="报告标题")
     parser.add_argument("--baseline", choices=("p50", "fixed"), default="p50", help="阶段时延基准来源")
     parser.add_argument("--dedupe", choices=("auto", "on", "off"), default="auto", help="整行去重策略")
@@ -767,6 +1192,10 @@ def main(argv: Iterable[str] | None = None) -> int:
         if not args.out:
             raise SystemExit("--emit html/both 时必须给 --out")
         written.append(write_html(stats, Path(args.out), title=args.title, source=source, notes=notes))
+    if args.emit == "offline":
+        if not args.out:
+            raise SystemExit("--emit offline 时必须给 --out")
+        written.append(write_offline_html(stats, Path(args.out), title=args.title, source=source, notes=notes))
 
     report = build_report(
         stats,
@@ -809,6 +1238,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         "baseline": {name: round(stats.baselines[name] / 1000.0, 1) for name in STAGES},
         "cause": {name: count for name, count, _ in stats.causes},
         "cause_pct": {name: rate for name, _, rate in stats.causes},
+        "chart_engine": "ai-to-echarts",
+        "charts": 3,
     }
 
     print(f"[access-latency-report] 数据源：{source}")

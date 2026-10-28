@@ -1,0 +1,10 @@
+{
+  "title": "门店投入产出",
+  "source": "ops.csv · n=6",
+  "series": [
+    { "name": "门店A", "data": [[8, 82], [10, 85], [12, 88]] },
+    { "name": "门店B", "data": [[6, 70], [9, 76], [11, 81]] }
+  ],
+  "chartType": "scatter",
+  "axisNames": { "x": "投入", "y": "产出" }
+}

@@ -39,8 +39,9 @@ EXEC_DESCRIPTION = """\
 1. 必须用 print() 输出关键结果——不打印就等于没算。
 2. 大表先探路：df.shape / df.dtypes / df.head()，再决定聚合方式，避免超时。
 3. 出错后读 traceback 定位最后一行，改完再跑；不要原样重试同一段代码。
-4. 常规图表优先写成 `/sandbox/out/xxx.chart.json`（受限 ECharts spec，前端渲染成交互图，\
-   字段与限额见系统提示）；只有箱线图/热力图/多子图/3D 或点数超限时才用 matplotlib 存 PNG。
+4. 交互图先把聚合结果写成 `/sandbox/work/xxx.chart.request.json`，再用
+   `run_skill_script(skill="ai-to-echarts", script="chart.py", ...)` 编译；不要手写
+   `/sandbox/out/*.chart.json`。只有箱线图/热力图/多子图/3D 或点数超限时才用 matplotlib 存 PNG。
 """
 
 

@@ -485,6 +485,12 @@ skills/access-latency-report/
 ├── SKILL.md          # frontmatter: name / description（必填） / metadata.keywords（用于关键词命中）
 ├── references/       # 可选：口径、字段表、图例说明，模型按需 read_file
 └── scripts/          # 可选：容器内执行的脚本，必须在文件末尾暴露 main()
+
+skills/ai-to-echarts/
+├── SKILL.md          # 图表契约、选型规则、宿主差异
+├── references/       # 数据契约、排版、模板、自检、反模式
+├── examples/         # 可直接复制的请求 JSON
+└── scripts/chart.py  # 确定性编译器：请求 → .chart.json（纯 stdlib）
 ```
 
 运行时有四条约定：
@@ -493,13 +499,54 @@ skills/access-latency-report/
    读全文（`SkillsMiddleware` 的渐进披露，来自 deepagents）。
 2. 用户问题命中 `metadata.keywords` 时会**强制 pin** 一次正文（`runner.skills_to_pin`），
    保证小模型也不会跳过；pin 注入的消息不写回历史，每个技能每会话只 pin 一次。
+   **关键词要写"口令级"的完整短语**（`access-latency-report` 只登记「接入时延分析」）：
+   宽词（如「接入时延」「时延分析」）会让技能在无关提问上被误 pin，
+   `tests/test_skills.py::test_latency_skill_needs_trigger_phrase` 守着这条。
 3. `scripts/` 与 `references/` 在 attach 时拷到容器 `/sandbox/skills/<name>/`，换租会重放；
    被改过则按 `(size, mtime)` 覆盖回宿主版本。**`SKILL.md` 不进容器**。
+   执行任一技能脚本前会同步**全部**技能，因此技能之间可以互相调用
+   （`access-latency-report --emit spec` → `ai-to-echarts/scripts/chart.py`）。
 4. 脚本用 `runpy.run_path(..., run_name='skill_main')` 执行并显式调用 `main()`，
    所以 `if __name__ == "__main__":` 不会触发——入口必须是可调用的函数。
 
 加了技能后跑一次 `/api/health` 之外的自检：`uv run pytest tests/test_skills.py -q`
 （会校验 name 与目录名一致、description 非空）。改完技能要重启会话才能刷新系统提示里的索引。
+
+### 11.2 把技能挂给 WorkBuddy（本机开发用）
+
+`skills/` 是**产品运行时**的技能目录；`.workbuddy/skills/` 是 **WorkBuddy 这个 IDE Agent** 的技能目录。
+同一份内容要出现在两处，用同步脚本保持一致：
+
+```bash
+python scripts/sync_workbuddy_skill.py            # 同步全部技能
+python scripts/sync_workbuddy_skill.py --check    # 只报告差异（返回码 1 = 有差异）
+```
+
+挂好之后**重启会话**，技能列表里会出现 `access-latency-report` 与 `ai-to-echarts`。
+
+> **为什么不用目录联接（junction / symlink）**：实测 Node 的
+> `fs.readdirSync(dir, {withFileTypes: true})` 对 junction 返回
+> `isSymbolicLink: true, isDirectory: false`。如果扫描器按 `isDirectory()` 过滤，
+> 联接会被静默跳过——技能看起来"装了但不生效"。所以必须是真实目录，配一个同步闸门。
+
+`.workbuddy/` 已在 `.gitignore` 里，副本不进版本库；团队克隆仓库后各自跑一次同步即可。
+改了 `skills/` 里的东西，记得重跑同步（`--check` 可以放进提交前检查）。
+
+两个环境跑法不同，`SKILL.md` 里已经写成 A/B 两路：
+
+| 环境 | 执行方式 | 依赖 |
+| --- | --- | --- |
+| sandbox-agent 产品 | `run_skill_script`（容器内，`/sandbox/*`） | 镜像已内置 pandas |
+| WorkBuddy / 其他 Agent | shell 跑 `latency_report.py` | 用项目 `.venv`；JSON 输入连 pandas 都不需要 |
+
+验证：在 WorkBuddy 里让它跑一次
+
+```bash
+.venv/Scripts/python.exe .workbuddy/skills/access-latency-report/scripts/latency_report.py \
+  --input data/ntn1.json --emit offline --out latency_report.html
+```
+
+输出 `SUMMARY {"attempt": 200, ...}` 即说明链路通。
 
 ---
 
@@ -615,35 +662,51 @@ web/src/
 
 ## 14. 交互图表（ECharts）
 
-常规图表不再出 PNG：模型把**聚合后的数据**写成受限 spec，宿主校验后补全为 ECharts option，前端渲染成可交互图。
+常规图表不再出 PNG：模型把**聚合后的数据**写成技能请求，`ai-to-echarts` 编译成受限 spec，
+宿主校验后补全为 ECharts option，前端渲染成可交互图。
 
 ### 14.1 链路
 
 ```
-沙箱 /sandbox/out/x.chart.json（spec）
+沙箱 /sandbox/work/x.chart.request.json（已算好的 categories/time + series）
+  → run_skill_script ai-to-echarts/chart.py：契约校验 + 选型 + 排版决策
+  → /sandbox/out/x.chart.json（受限 spec）
   → _sync_artifacts 校验（字段白名单 / 限额 / 安全）
-  → 覆写为最终 option（主题、图例、dataZoom、aria）
+  → 覆写为最终 option（暗色主题、图例、dataZoom、aria）
   → SSE artifact {kind: "chart"} —— 工具执行时即时推送，不等整轮结束
   → 前端 ChartCard 异步加载 echarts → setOption
 ```
 
 ### 14.2 spec 字段（多写一个就拒）
 
+`.chart.json` 由 `chart.py` 生成，**不要手写**。字段如下：
+
 | 字段                   | 必填     | 说明                                                            |
 | -------------------- | ------ | ------------------------------------------------------------- |
 | `schema`             | 是      | 固定 `1`                                                        |
 | `title` / `subtitle` | 是 / 否  | ≤80 字符；subtitle 放口径与单位                                        |
-| `xAxis`              | 除饼图外必填 | `{type: category\|value, name, data}`，`data` ≤500             |
-| `yAxis`              | 否      | `{name}`，单轴                                                   |
-| `series[]`           | 是      | `type` ∈ `line/bar/scatter/pie`；饼图 `data` 为 `[{name, value}]` |
+| `xAxis`              | 除饼 / 漏斗 / 仪表盘外必填 | `{type: category\|value\|time, name, data}`；`time` 不带 `data` |
+| `yAxis`              | 否      | `{type: value\|category, name, data}`；横向条形时 y 为 category         |
+| `series[]`           | 是      | `type` ∈ `line/bar/scatter/pie/radar/funnel/gauge`；bar + line 可组合（combo） |
 | `source`             | 是      | 数据出处，如 `sales_2024.xlsx · n=288`                              |
 
-限额：系列 ≤8、单系列 ≤500 点、合计 ≤2000 点、饼图 ≤30 片、单文件 ≤256KB、单次执行 ≤4 张。  
+数据形状：
+
+- `line/bar`：`data` 为数字 / null 数组，长度等于类目数；
+- 时间轴 `line`：`xAxis.type=time`，`data` 为 `[[时间, 数值], ...]`，不允许 null；
+- 横向条形：`xAxis.type=value`、`yAxis.type=category`，`yAxis.data` 是类目；
+- `scatter`：双 value 轴，`data` 为 `[[x, y], ...]`；
+- `pie/funnel`：`data` 为 `[{name, value}]`，只能单系列；
+- `radar`：`xAxis.data` 是维度名，`data` 是数字数组，1–6 条系列；
+- `gauge`：单个 `{name, value}`，值域 0–100；
+- `combo`：柱线组合，每条 series 声明 `type: bar|line`，至少各一条。
+
+限额：系列 ≤8（雷达 ≤6）、单系列 ≤500 点、合计 ≤2000 点、饼图 ≤30 片、单文件 ≤256KB、单次执行 ≤4 张。
 数字里的 `NaN/Inf` 自动转 `null`（JSON 不允许非有限数）。
 
 ### 14.3 什么时候仍用 matplotlib
 
-箱线图、热力图、多子图、3D、带回归/置信区间的统计图，或点数超限、需要像素级排版时——  
+箱线图、热力图、多子图、3D、带回归/置信区间的统计图，或需要像素级排版时——
 提示词里写清了分界，模型会直接存 `/sandbox/out/*.png`。
 
 ### 14.4 安全
@@ -657,13 +720,39 @@ web/src/
 
 ### 14.5 前端体积
 
-| 产物                    | 原始     | gzip   |
-| --------------------- | ------ | ------ |
-| 主包                    | 155 KB | 57 KB  |
-| echarts（异步，仅在真的看图时下载） | 564 KB | 189 KB |
+| 产物                    | 原始      | gzip    |
+| --------------------- | ------- | ------- |
+| 主包                    | 158 KB  | 58.5 KB |
+| echarts（异步，仅在真的看图时下载） | 591 KB  | 198 KB  |
+| ChartCard（异步）         | 2.0 KB  | 1.1 KB  |
 
 echarts 用静态具名导入 + `defineAsyncComponent` 保持可 tree-shaking；若改成 `import('echarts/charts')`  
 这样的命名空间导入，体积会涨到 335 KB gzip。
+
+### 14.6 ai-to-echarts 技能
+
+图表生成由 `skills/ai-to-echarts/` 统一负责，宿主只保留**安全边界 + 暗色主题**。
+`access-latency-report --emit spec` 也已改为在脚本内调用 `ai-to-echarts` 的编译器，
+因此固定报告的三张图同样走这条链路；两份技能需要安装在同一父目录（仓库的 `skills/` 已满足）。
+
+| 层 | 负责什么 |
+| --- | --- |
+| `SKILL.md` + `references/` | 数据契约、bar/line 自动选型、横向规则、null / 单位 / 图例规则 |
+| `scripts/chart.py` | 确定性校验与编译；拒绝时给三段式原因；不聚合、不排序、不改数 |
+| `charts/spec.py` | 白名单、限额、PII / 外链拦截、主题注入、dataZoom、aria |
+| `ChartCard.vue` | 渲染与 PNG 导出 |
+
+调用方式（模型在沙箱里执行）：
+
+```text
+run_skill_script(
+  skill="ai-to-echarts",
+  script="chart.py",
+  arguments="--input /sandbox/work/region_trend.chart.request.json --out /sandbox/out --name region_trend"
+)
+```
+
+设计取舍、可行性评估与收益见 [docs/ai-to-echarts-integration.md](docs/ai-to-echarts-integration.md)。
 
 ---
 

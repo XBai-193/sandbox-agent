@@ -1,0 +1,10 @@
+{
+  "title": "团队能力评估",
+  "source": "hr_review.csv · n=2",
+  "categories": ["技能", "沟通", "交付", "学习", "协作"],
+  "series": [
+    { "name": "张三", "data": [80, 70, 90, 85, 75] },
+    { "name": "李四", "data": [70, 75, 80, 88, 82] }
+  ],
+  "chartType": "radar"
+}

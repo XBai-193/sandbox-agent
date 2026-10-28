@@ -406,6 +406,10 @@ class SandboxRuntime:
                     for host in sorted(base.rglob("*")):
                         if not host.is_file():
                             continue
+                        # 跳过宿主测试/运行产生的缓存；它们既不是技能源码，也可能导致容器里
+                        # 出现与源文件不一致的旧字节码。
+                        if "__pycache__" in host.parts or host.suffix == ".pyc":
+                            continue
                         relative = host.relative_to(skill.root).as_posix()
                         remote = f"{SKILLS_DIR}/{skill.name}/{relative}"
                         stat = host.stat()

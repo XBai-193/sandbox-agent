@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { BarChart, LineChart, PieChart, ScatterChart } from 'echarts/charts'
+import { BarChart, FunnelChart, GaugeChart, LineChart, PieChart, RadarChart, ScatterChart } from 'echarts/charts'
 import {
   AriaComponent,
   DataZoomComponent,
   GridComponent,
   LegendComponent,
+  RadarComponent,
   TitleComponent,
   TooltipComponent,
 } from 'echarts/components'
@@ -21,11 +22,15 @@ use([
   BarChart,
   PieChart,
   ScatterChart,
+  RadarChart,
+  FunnelChart,
+  GaugeChart,
   GridComponent,
   TooltipComponent,
   LegendComponent,
   TitleComponent,
   DataZoomComponent,
+  RadarComponent,
   AriaComponent,
   CanvasRenderer,
 ])

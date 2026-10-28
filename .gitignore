@@ -18,6 +18,7 @@ data/*.xlsx
 data/*.json
 workspace/*
 !workspace/.gitkeep
+outputs/
 
 # 前端
 web/node_modules/

@@ -136,10 +136,12 @@ def build_skill_tools(session: Session):
         except ValueError as exc:
             return f"参数解析失败（引号是否配对？）：{exc}"
 
-        # 池模式下一轮可能换了容器，技能文件也会随之消失；每次执行前补齐，幂等且只几十 KB
+        # 池模式下一轮可能换了容器，技能文件也会随之消失；每次执行前补齐，幂等且只几十 KB。
+        # 同步**全部**技能而不是只同步当前脚本：技能之间可能互相依赖（例如
+        # access-latency-report 的 --emit spec 会调用同级 ai-to-echarts 的编译器）。
         try:
             session.ensure_runtime()
-            session.runtime.sync_skills([meta])
+            session.runtime.sync_skills(scan_skills(settings))
         except Exception as exc:  # noqa: BLE001 - 沙箱不可用要如实回给模型
             return f"沙箱不可用，无法执行技能脚本：{type(exc).__name__}: {exc}"
 

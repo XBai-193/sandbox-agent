@@ -214,6 +214,8 @@ def test_skill_end_to_end(settings, docker_ready: None, tmp_path: Path) -> None:
     assert "必须跑脚本" in joined
     # 2) 脚本真的跑出了 SUMMARY
     assert "SUMMARY {" in joined
+    # 2.1) 图表由 ai-to-echarts 编译（不是脚本手写 spec）
+    assert "图表编译：ai-to-echarts" in joined
     # 3) 三张图 + 一份 Markdown 都回传到了本机（chart.json 已被宿主转换成 option）
     artifacts = session.directory / "artifacts"
     for name in ("access_success_pie", "latency_dist", "latency_cause"):
@@ -221,6 +223,9 @@ def test_skill_end_to_end(settings, docker_ready: None, tmp_path: Path) -> None:
         assert path.is_file(), f"{name} 未回传"
         payload = json.loads(path.read_text(encoding="utf-8"))
         assert payload["series"], f"{name} 没有系列"
+        if name in {"latency_dist", "latency_cause"}:
+            # 柱线组合由 ai-to-echarts 的 combo 编译器生成，不是脚本手写 spec
+            assert [item["type"] for item in payload["series"]] == ["bar", "line"]
     assert (artifacts / "latency_report.md").is_file()
     # 4) 轨迹记录了技能同步与脚本执行
     trace = (session.directory / "trace.jsonl").read_text(encoding="utf-8")

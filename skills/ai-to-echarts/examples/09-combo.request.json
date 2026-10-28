@@ -1,0 +1,13 @@
+{
+  "title": "接入时延分布",
+  "subtitle": "成功接入 986 次 · 柱=次数，折线=占比%",
+  "source": "ntn1-5.json · 分析 999 条",
+  "chartType": "combo",
+  "categories": ["达标(≤15s)", "高(15-50s]", "超高(>50s)"],
+  "axisNames": { "x": "时延档位" },
+  "unit": "次数 / 占比%",
+  "series": [
+    { "name": "次数", "type": "bar", "data": [442, 259, 285] },
+    { "name": "占比%", "type": "line", "data": [44.8, 26.3, 28.9], "smooth": true }
+  ]
+}

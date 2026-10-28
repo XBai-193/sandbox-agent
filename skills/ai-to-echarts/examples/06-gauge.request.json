@@ -1,0 +1,10 @@
+{
+  "title": "季度目标完成率",
+  "source": "okr_2024Q3.csv · n=1",
+  "categories": ["季度目标"],
+  "series": [
+    { "name": "完成率", "data": [72] }
+  ],
+  "chartType": "gauge",
+  "unit": "%"
+}

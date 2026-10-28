@@ -204,8 +204,9 @@ def get_skill(settings: Settings, name: str) -> SkillMeta | None:
 def match_skills(question: str, skills: list[SkillMeta], *, limit: int = 2, min_score: int = 3) -> list[SkillMeta]:
     """关键词打分，用于 pinned_skills 的确定性兜底。
 
-    命中名字算 6 分，每个关键词按长度加分（上限 6）。阈值 3 意味着"接入时延"
-    这种长度 ≥3 的词单独出现就足够命中。
+    命中名字算 6 分，每个关键词按长度加分（上限 6）。阈值 3 意味着长度 ≥3 的关键词
+    单独出现就足够命中——所以关键词要写"口令"级的完整短语（`access-latency-report`
+    只登记「接入时延分析」），写成「接入时延」这类宽词会把技能误 pin 进来。
     """
     text = (question or "").lower()
     if not text.strip():

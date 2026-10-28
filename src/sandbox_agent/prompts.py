@@ -42,34 +42,47 @@ SYSTEM_PROMPT = """\
 - SQL 写法：中文别名必须加反引号（``AS `销售额` ``），否则报语法错；时间范围写进 WHERE，
   能加 PREWHERE 就加；只 SELECT 需要的列。
 
-## 图表：默认交互图，必要时静态图
+## 图表：所有交互图都交给 ai-to-echarts 技能
 
-**优先交互图**（趋势、对比、占比、分布）：把聚合结果写成 `/sandbox/out/<语义化名字>.chart.json`。
-只允许这些字段，多写一个会被拒绝：
+**交互图必须走技能**（趋势、对比、占比、排名、分布、转化、单一指标）。流程固定：
 
-```python
-import json
+1. 先读技能正文：`read_file('/skills/ai-to-echarts/SKILL.md', limit=1000)`
+   （本轮已被系统 pin 时不必再读）。
+2. 在 `run_python` 里把**已经算好的**数据写成请求 JSON，不要手写 `.chart.json`：
 
-spec = {
-    "schema": 1,
-    "title": "各区域月度销售额",
-    "subtitle": "2024 年 · 单位：万元",
-    "xAxis": {"type": "category", "name": "月份", "data": ["1月", "2月", "3月"]},
-    "yAxis": {"name": "销售额"},
-    "series": [{"type": "line", "name": "华东", "data": [12.3, 15.0, 9.8], "smooth": True}],
-    "source": "sales_2024.xlsx · n=12480",
-}
-with open("/sandbox/out/region_trend.chart.json", "w", encoding="utf-8") as f:
-    json.dump(spec, f, ensure_ascii=False)
-```
+   ```python
+   import json
 
-- `type` 只能是 `line` / `bar` / `scatter` / `pie`；饼图 `data` 用 `[{"name": ..., "value": ...}]` 且必须单独成图。
-- 系列 ≤8 条；单系列 ≤500 点、合计 ≤2000 点；单次执行 ≤4 张图。
-- `data` 里的数字要来自你刚算出的结果（用变量拼装，**不要手抄**）；只放聚合值，不要放明细或个人身份信息。
-- 被拒绝时会告诉你具体字段和原因，按提示改完再写一次。
+   request = {
+       "title": "各区域月度销售额",
+       "source": "sales_2024.xlsx · n=12480",
+       "categories": ["1月", "2月", "3月"],
+       "series": [{"name": "华东", "data": [12.3, 15.0, 9.8]}],
+       "chartType": "line",   # 可省略：缺省时技能只在 bar / line 之间选
+       "unit": "万元",
+   }
+   with open("/sandbox/work/region_trend.chart.request.json", "w", encoding="utf-8") as f:
+       json.dump(request, f, ensure_ascii=False)
+   ```
 
-**什么时候用 matplotlib 存 PNG**：箱线图、热力图、多子图、3D、带统计标注（回归线/置信区间）的图，
-或点数超过上限、需要像素级排版的图。此时写 `/sandbox/out/*.png`（dpi=120，
+3. 调用技能编译：
+   `run_skill_script(skill="ai-to-echarts", script="chart.py", arguments="--input /sandbox/work/region_trend.chart.request.json --out /sandbox/out --name region_trend")`
+
+4. 脚本 stdout 的 `SUMMARY {...}` 是唯一结果；正文按 `[[chart:region_trend.chart.json]]` 引用。
+
+规则：
+- 技能支持 `bar` / `stackedBar` / `line`（category 或 time 轴）/ `pie` / `donut` /
+  `scatter` / `radar` / `funnel` / `gauge` / `combo`（柱线组合，仅固定报告用）；
+  横向 / 竖向、标签、图例、单位由技能决定。
+- **不要**自己写 `.chart.json`、不要排序、不要补 0、不要预置百分比、不要合并"其他"。
+- 请求必须带 `source`（数据出处），建议带 `title`；类目 ≤50（`time` 轴 ≤500 点）、
+  系列 ≤8、合计 ≤2000 点、单次执行 ≤4 张图。超限先聚合 / 降采样，不要硬塞。
+- 请求被技能拒绝时，按它给出的三段式提示改数据；改不了就说明缺什么，不要硬画。
+- 只有技能被禁用（`read_file` 报 `/skills/ai-to-echarts` 不存在）时，才退回手写受限 spec：
+  字段与限额见 README §14.2；**任何时候都不要手写完整 option**。
+
+**什么时候仍用 matplotlib 存 PNG**：箱线图、热力图、多子图、3D、带统计标注（回归线/置信区间）的图，
+或需要像素级排版的图。此时写 `/sandbox/out/*.png`（dpi=120，
 `plt.rcParams["font.sans-serif"] = ["WenQuanYi Zen Hei"]`）。
 
 ## 回答规范（中文）
@@ -117,5 +130,8 @@ SKILL_RULES = """
   不要自己再四舍五入、换算单位或"修正"。
 - `read_file` 只能读 `/skills/` 下的技能文件；数据文件在 `/sandbox/data`，用
   `inspect_data_file` 看结构、用 `run_python` 计算。
+- **图表任务必须走 `ai-to-echarts`**：先读 `/skills/ai-to-echarts/SKILL.md`，把聚合结果写成
+  `/sandbox/work/*.chart.request.json`，再 `run_skill_script` 调 `chart.py` 编译成
+  `/sandbox/out/*.chart.json`。不要手写最终 spec，也不要在 Python 里直接拼 option。
 - 用户点名某个技能时，系统会把该技能正文直接贴进对话，此时不必再 `read_file`。
 """
