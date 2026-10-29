@@ -36,6 +36,8 @@ class Session:
     uploads: dict[str, StagedFile] = field(default_factory=dict)
     # 已经 pin 过的技能：同一会话不重复注入正文，否则历史会被技能全文撑爆
     pinned_skills: set[str] = field(default_factory=set)
+    # 轮次序号：exec 事件只在本轮内唯一，靠它才能把 turn 与它产生的 exec 串起来
+    turn_seq: int = field(default=0, init=False)
     _closed: bool = field(default=False, init=False)
 
     @classmethod

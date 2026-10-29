@@ -29,6 +29,10 @@ def build_chat_model(settings: Settings) -> Any:
         # 流式：invoke 内部走 SSE，token 通过 on_llm_new_token 回调逐块吐出
         "streaming": settings.stream,
     }
+    if settings.stream:
+        # 流式响应默认不带 usage，必须显式要（OpenAI 的 stream_options.include_usage），
+        # 否则 AIMessage.usage_metadata 为空、轨迹里的 tokens 永远是 null
+        kwargs["stream_usage"] = settings.stream_usage
     api_key = settings.resolve_api_key()
     if api_key:
         kwargs["api_key"] = api_key

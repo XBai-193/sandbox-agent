@@ -36,6 +36,9 @@ EXEC_DESCRIPTION = """\
 - 单次执行超时 90 秒；**变量在同一会话多轮之间保留**，可以直接用上一轮定义的 df。
 
 约定：
+0. **需要让宿主精确记住某个计算结果时用 `emit(名字, 值)`**，例如
+   `emit("total", df['销售额'].sum())`。它会把「名字 = 值」列在回显里并写入轨迹；
+   `值` 必须由代码算出，不要手写常量。回答里可用 `[[名字]]` 引用（名字用英文小写下划线）。
 1. 必须用 print() 输出关键结果——不打印就等于没算。
 2. 大表先探路：df.shape / df.dtypes / df.head()，再决定聚合方式，避免超时。
 3. 出错后读 traceback 定位最后一行，改完再跑；不要原样重试同一段代码。
@@ -80,6 +83,12 @@ def render_result(result: ExecResult, max_chars: int) -> str:
         parts.append(body)
         if omitted:
             parts.append(f"（stderr 已截断，省略 {omitted} 字符）")
+
+    # getattr 兜底：测试与外部调用可能只构造 ExecResult 的子集
+    if getattr(result, "emits", None):
+        parts.append("── 已登记结果（回答里可用 [[名字]] 引用）──")
+        for key, value in result.emits:
+            parts.append(f"- {key} = {value}")
 
     if result.artifacts:
         parts.append("── 产物（已回传到本机）──")

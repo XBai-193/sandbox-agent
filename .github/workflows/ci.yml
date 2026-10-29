@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  push:
+    branches: [develop, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-test:
+    name: lint + test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      - name: Lint
+        run: uv run --frozen ruff check .
+
+      # 只跑不需要 Docker 的测试。12 个 sandbox 用例要拉起真实容器与镜像，
+      # 放在本机验证（uv run pytest -m sandbox），不占用 CI 时间也不因 runner 环境漂移。
+      # AGENTS.md 的新鲜度由 tests/test_agents_md.py 在这里一并守住。
+      - name: Test
+        run: uv run --frozen pytest -q -m "not sandbox"

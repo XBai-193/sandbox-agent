@@ -50,6 +50,14 @@ class Settings(BaseSettings):
         default=True,
         description="模型流式输出：Web 端逐字显示答案与正在生成的代码；CLI 行为不变",
     )
+    stream_usage: bool = Field(
+        default=True,
+        description=(
+            "流式响应是否请求 token 用量（OpenAI 的 stream_options.include_usage）。"
+            "实测：不显式打开时 usage_metadata 为空，轨迹里的 tokens 会一直是 null。"
+            "网关不认这个字段时置 0——代价是失去 token 计量"
+        ),
+    )
     max_tokens: int = Field(
         default=4096,
         ge=256,
@@ -58,6 +66,18 @@ class Settings(BaseSettings):
             "单次回复的 token 上限，**不是上下文长度**。"
             "设成等于模型的 max_model_len 会让输入预算变成 0（vLLM 直接 400）。"
         ),
+    )
+    price_input_per_mtok: float = Field(
+        default=0.0,
+        ge=0.0,
+        description=(
+            "输入 token 单价（美元/百万），只用于轨迹里的成本估算。"
+            "默认 0 = 不估算（自建 vLLM 的真实边际成本为 0，记 0 会与「未采集」混淆）；"
+            "接付费 API 时按价目表填写"
+        ),
+    )
+    price_output_per_mtok: float = Field(
+        default=0.0, ge=0.0, description="输出 token 单价（美元/百万），语义同上"
     )
 
     # ---------- 沙箱 ----------
@@ -139,6 +159,46 @@ class Settings(BaseSettings):
     ch_export_timeout_s: int = Field(default=180, ge=10, le=3600, description="导出 parquet 的总时限")
     ch_export_max_rows: int = Field(default=1_000_000, ge=1000, description="单次导出最大行数")
     ch_export_max_mb: int = Field(default=50, ge=1, le=500, description="单次导出文件大小上限（MB）")
+
+    # ---------- 轨迹 ----------
+    trace_payload: bool = Field(
+        default=True,
+        description=(
+            "轨迹是否记录代码正文与 stdout 尾部。关闭后只留 code_sha 与字符数，"
+            "轨迹将无法回放；开启时注意 stdout 可能含用户数据，留存策略需与 PII 要求一致"
+        ),
+    )
+    trace_code_chars: int = Field(default=4000, ge=0, le=40000, description="写入轨迹的单次代码上限（字符）")
+    trace_stdout_chars: int = Field(
+        default=2000, ge=0, le=40000, description="写入轨迹的 stdout 尾部上限（字符，结果通常在末尾）"
+    )
+    trace_text_chars: int = Field(
+        default=4000, ge=0, le=40000, description="写入轨迹的单轮问题/回答上限（字符）"
+    )
+
+    # ---------- 验证 ----------
+    number_check: bool = Field(
+        default=True,
+        description=(
+            "答案数字溯源探针：统计「答案里的数字能否在本轮工具输出中找到出处」并写入 turn 事件。"
+            "**只统计，不拦截、不重试**；先看真实误报率再决定是否升级为硬校验"
+        ),
+    )
+    emit_rewrite: bool = Field(
+        default=True,
+        description=(
+            "模型登记了结果却没在正文里引用时，要求它按 [[名字]] 重写一次。"
+            "实测模型只有约一半轮次会主动引用；不返工则核对只覆盖一半，返工代价是多一次模型调用"
+        ),
+    )
+    number_check_derived: bool = Field(
+        default=False,
+        description=(
+            "探针是否把「同一次工具输出内、两数四则能还原的数」认作合法心算。"
+            "实测：开启后可疑率 18.6%→5.5%，但 12 个受控编造样本的检出率降到 0%"
+            "（两数运算的表达力太强，编造和心算无法区分）。仅供排障与对照，不要在生产开启"
+        ),
+    )
 
     # ---------- 智能体 ----------
     max_steps: int = Field(default=40, ge=4, description="单轮对话内 LangGraph 最大节点步数")

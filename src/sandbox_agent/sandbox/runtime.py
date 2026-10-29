@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import ast
 import logging
 import re
 import shlex
@@ -37,7 +38,7 @@ from ..config import Settings
 from ..ingest import StagedFile
 from ..trace import Tracer
 from .docker_env import ensure_docker_endpoint
-from .kernel import open_clean_session
+from .kernel import _EMIT_BOOTSTRAP, open_clean_session
 from .policy import Finding, scan_code
 from .pool import Lease, LeasePool, LeaseTimeout, PoolUnavailable, runtime_configs
 
@@ -57,6 +58,31 @@ EXIT_BLOCKED = 126
 
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".svg"}
+
+# 容器侧 emit() 打印的登记行；宿主据此拿到"名字 → 值"的确定映射
+EMIT_PREFIX = "@@EMIT@@"
+_EMIT_LINE = re.compile(rf"^{EMIT_PREFIX} (?P<key>.+?)\t(?P<value>.*)$")
+
+
+def parse_emits(stdout: str) -> list[tuple[str, Any]]:
+    """解析 emit() 的输出行。字面量还原类型，失败就保留原字符串。
+
+    为什么用 stdout 而不是让容器写文件：这是最小改动——不用挂载、不用新目录约定，
+    也不依赖模型知道文件路径；而且 emit 的行本来就会出现在模型看到的回显里，
+    一条通道两个用途（给模型看、给宿主解析）。
+    """
+    found: list[tuple[str, Any]] = []
+    for line in (stdout or "").splitlines():
+        match = _EMIT_LINE.match(line)
+        if not match:
+            continue
+        raw = match.group("value")
+        try:
+            value: Any = ast.literal_eval(raw)
+        except (ValueError, SyntaxError):
+            value = raw
+        found.append((match.group("key"), value))
+    return found
 
 
 def artifact_kind(name: str) -> str:
@@ -107,6 +133,8 @@ class ExecResult:
     artifacts: list[Artifact] = field(default_factory=list)
     charts: list[ChartMeta] = field(default_factory=list)
     chart_errors: list[str] = field(default_factory=list)
+    # 模型用 emit() 显式登记的计算结果：(名字, 值)。值由容器里的代码算出，不是模型手写
+    emits: list[tuple[str, Any]] = field(default_factory=list)
     note: str | None = None
 
     @property
@@ -129,6 +157,24 @@ def _redact(message: str, limit: int = 300) -> str:
     """异常信息里的 Docker 端点属于侦察信息，回显给模型前先抹掉。"""
     cleaned = _ENDPOINT_PATTERN.sub("<docker-endpoint>", message)
     return cleaned[:limit]
+
+
+def _clip_head(text: str, limit: int) -> tuple[str, bool]:
+    """保留开头，返回 (文本, 是否被截断)。用于代码正文——前几十行足以还原意图。"""
+    if limit <= 0:
+        return "", bool(text)
+    if len(text) <= limit:
+        return text, False
+    return text[:limit], True
+
+
+def _clip_tail(text: str, limit: int) -> tuple[str, bool]:
+    """保留结尾。stdout 的关键数字与 traceback 的关键行都在末尾。"""
+    if limit <= 0:
+        return "", bool(text)
+    if len(text) <= limit:
+        return text, False
+    return text[-limit:], True
 
 
 class SandboxRuntime:
@@ -165,6 +211,10 @@ class SandboxRuntime:
         self._skill_files: dict[str, tuple[int, float]] = {}
         self._seen_artifacts: dict[str, tuple[int, float]] = {}
         self._exec_seq = 0
+        # 已经注入过 emit() 的那个内核对象；换了内核（重建/重租）就要重新注入
+        self._emit_bound_to: object | None = None
+        # 本轮登记过的结果：名字 → 值。由 execute_turn 在每轮开始时清空
+        self.emits: dict[str, Any] = {}
         self._hard_failures = 0
         self._recoveries = 0
         self._started_at: float | None = None
@@ -520,12 +570,16 @@ class SandboxRuntime:
             if self._pool is not None and self._lease is not None:
                 self._pool.touch(self._lease)
 
+            # 注入耗时不计入 cell_timeout：它是内核初始化，不是用户代码
+            self._ensure_emit()
             started = time.perf_counter()
             recovered = False
             try:
                 output = self._session.run(code, timeout=self._settings.cell_timeout_s)  # type: ignore[union-attr]
                 duration = int((time.perf_counter() - started) * 1000)
                 self._hard_failures = 0
+                for key, value in parse_emits(output.stdout or ""):
+                    self.emits[key] = value
                 report = self._sync_artifacts()
                 result = ExecResult(
                     exec_id=exec_id,
@@ -534,6 +588,7 @@ class SandboxRuntime:
                     stderr=output.stderr or "",
                     duration_ms=duration,
                     findings=scan.warnings,
+                    emits=parse_emits(output.stdout or ""),
                     artifacts=report.artifacts,
                     charts=report.charts,
                     chart_errors=report.errors,
@@ -588,6 +643,21 @@ class SandboxRuntime:
                     if recovered
                     else "容器重建失败，请检查 Docker 状态。",
                 )
+
+    def _ensure_emit(self) -> None:
+        """把 emit() 注入内核，每个内核一次。
+
+        必须在**首次真正执行时**做，不能在 ``open()`` 之后立刻做：那时 runner 还没开始轮询
+        命令目录，写入的 cell 会被静默丢弃（实测返回 exit=0 但什么都没执行）。
+        用内核对象的身份做标记，重建或重租之后自动重新注入。
+        """
+        if self._session is None or self._emit_bound_to is self._session:
+            return
+        try:
+            self._session.run(_EMIT_BOOTSTRAP)
+            self._emit_bound_to = self._session
+        except Exception as exc:  # noqa: BLE001 - 注入失败只降级，不阻塞执行
+            logger.warning("emit 注入失败（本轮按无 emit 处理）：%s", exc)
 
     def _require_session(self) -> None:
         if self._session is None:
@@ -651,19 +721,29 @@ class SandboxRuntime:
             f" · 产物 {len(result.artifacts)}" if result.artifacts else "",
             f" · {purpose[:40]}" if purpose else "",
         )
-        self._tracer.event(
-            "exec",
-            exec_id=result.exec_id,
-            purpose=purpose,
-            exit_code=result.exit_code,
-            duration_ms=result.duration_ms,
-            code_sha=hashlib.sha256(code.encode("utf-8")).hexdigest()[:16],
-            code_chars=len(code),
-            stdout_chars=len(result.stdout),
-            stderr_chars=len(result.stderr),
-            artifacts=[a.name for a in result.artifacts],
-            warnings=[f.rule for f in result.findings],
-        )
+        fields: dict[str, Any] = {
+            "exec_id": result.exec_id,
+            "purpose": purpose,
+            "exit_code": result.exit_code,
+            "duration_ms": result.duration_ms,
+            "code_sha": hashlib.sha256(code.encode("utf-8")).hexdigest()[:16],
+            "code_chars": len(code),
+            "stdout_chars": len(result.stdout),
+            "stderr_chars": len(result.stderr),
+            "artifacts": [a.name for a in result.artifacts],
+            "emits": [key for key, _ in result.emits],
+            "warnings": [f.rule for f in result.findings],
+        }
+        # 代码正文与 stdout 是"事后能复现"的唯一依据；哈希只能证明同一份代码，证明不了它算了什么。
+        # 开关默认开，因为关掉之后轨迹就退化成计数器，评估与复核都无从谈起。
+        if self._settings.trace_payload:
+            code_text, code_cut = _clip_head(code, self._settings.trace_code_chars)
+            stdout_text, stdout_cut = _clip_tail(result.stdout, self._settings.trace_stdout_chars)
+            fields["code"] = code_text
+            fields["code_truncated"] = code_cut
+            fields["stdout_tail"] = stdout_text
+            fields["stdout_truncated"] = stdout_cut
+        self._tracer.event("exec", **fields)
 
     # ------------------------------------------------------------------ 产物
     def _sync_artifacts(self) -> SyncReport:

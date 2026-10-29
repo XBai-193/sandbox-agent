@@ -1,0 +1,279 @@
+"""emit()：模型登记计算结果、宿主精确取值的通道（最小验证版）。
+
+要验证的核心命题只有一句：**名字是模型起的，值必须由代码算出**。
+所以这里既测解析的健壮性，也测"模型手写常量"不会被当成合法值——
+后者不该由这层拦（它拦不住），但至少要保证宿主拿到的是代码执行后的值。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+from sandbox_agent.config import Settings
+from sandbox_agent.runner import execute_turn
+from sandbox_agent.sandbox.runtime import EMIT_PREFIX, ExecResult, parse_emits
+from sandbox_agent.tools.execute import render_result
+from sandbox_agent.verify import resolve_refs
+
+
+def _line(key: str, raw: str) -> str:
+    return f"{EMIT_PREFIX} {key}\t{raw}"
+
+
+def test_parse_emits_restores_types() -> None:
+    stdout = "\n".join([_line("total", "2815766"), _line("share", "35.2"), _line("label", "'华东'")])
+    assert parse_emits(stdout) == [("total", 2815766), ("share", 35.2), ("label", "华东")]
+
+
+def test_parse_emits_keeps_plain_text() -> None:
+    """非字面量（如对象 repr）不能解析，就原样保留，别让整轮挂掉。"""
+    assert parse_emits(_line("frame", "<pandas.DataFrame>")) == [("frame", "<pandas.DataFrame>")]
+
+
+def test_parse_emits_ignores_normal_output() -> None:
+    stdout = "华东 992412\n华南 751137\n随便一行 @@EMIT@@ 但不是行首\n"
+    assert parse_emits(stdout) == []
+
+
+def test_parse_emits_handles_empty_stdout() -> None:
+    assert parse_emits("") == []
+
+
+def test_parse_emits_preserves_order_and_duplicates() -> None:
+    stdout = "\n".join([_line("a", "1"), _line("b", "2"), _line("a", "3")])
+    assert parse_emits(stdout) == [("a", 1), ("b", 2), ("a", 3)]
+
+
+def _result(**kwargs: object) -> ExecResult:
+    base = {"exec_id": 1, "exit_code": 0, "stdout": "", "stderr": "", "duration_ms": 5}
+    return ExecResult(**{**base, **kwargs})  # type: ignore[arg-type]
+
+
+def test_render_lists_emitted_values() -> None:
+    """回显要显式告诉模型"登记成功了"，否则它不知道该在答案里引用什么。"""
+    text = render_result(_result(emits=[("total", 2815766), ("share", 35.2)]), 8000)
+    assert "已登记结果" in text
+    assert "total = 2815766" in text
+    assert "share = 35.2" in text
+
+
+def test_render_omits_section_without_emits() -> None:
+    text = render_result(_result(stdout="ok"), 8000)
+    assert "已登记结果" not in text
+
+
+def test_settings_defaults_keep_emit_optional() -> None:
+    """注入是增强不是前提：ExecResult 默认就应该能没有 emits。"""
+    assert _result().emits == []
+    assert SimpleNamespace(emits=[]) is not None
+
+
+# ---------------------------------------------------------------- 回填与校验
+
+
+def test_resolve_replaces_ref_with_emitted_value() -> None:
+    report = resolve_refs("总额 [[total]] 元", {"total": 2815766})
+    assert report.text == "总额 2,815,766 元"
+    assert report.replaced == 1
+    assert report.clean
+
+
+def test_resolve_accepts_rounded_literal_next_to_ref() -> None:
+    """模型常写「281.58 万元」再挂占位符，换算误差在 1% 内应算一致。"""
+    report = resolve_refs("总额 281.58 万元（[[total]] 元）", {"total": 2815766})
+    assert report.text == "总额 281.58 万元（2,815,766 元）"
+    assert report.clean
+
+
+def test_resolve_flags_contradicting_literal() -> None:
+    """这是闭环的核心价值：字面值和登记值差 22%，必须被指出来。"""
+    report = resolve_refs("总额 218.58 万元（[[total]] 元）", {"total": 2815766})
+    assert not report.clean
+    assert report.mismatched and "2,815,766" in report.mismatched[0]
+
+
+def test_resolve_keeps_unknown_ref_and_reports_missing() -> None:
+    report = resolve_refs("见 [[ghost]] 一节", {"total": 1})
+    assert report.text == "见 [[ghost]] 一节"
+    assert report.missing == ("ghost",)
+    assert not report.clean
+
+
+def test_resolve_ignores_chart_placeholders() -> None:
+    """图表占位符由 prune_chart_refs 管，这里不能抢。"""
+    report = resolve_refs("[[chart:region_sales.chart.json]]", {})
+    assert report.text == "[[chart:region_sales.chart.json]]"
+    assert report.replaced == 0
+
+
+def test_resolve_formats_float_without_noise() -> None:
+    report = resolve_refs("占比 [[pct]]%", {"pct": 35.2})
+    assert report.text == "占比 35.2%"
+
+
+def test_resolve_handles_text_values() -> None:
+    report = resolve_refs("区域 [[name]]", {"name": "华东"})
+    assert report.text == "区域 华东"
+
+
+def test_resolve_is_noop_without_placeholders() -> None:
+    text = "纯文字，没有任何占位符。"
+    assert resolve_refs(text, {"a": 1}).text == text
+
+
+def test_resolve_counts_each_replacement() -> None:
+    report = resolve_refs("[[a]] 和 [[b]]，又是 [[a]]", {"a": 1, "b": 2})
+    assert report.text == "1 和 2，又是 1"
+    assert report.replaced == 3
+
+
+# ---------------------------------------------------------------- 格式返工
+
+
+class _SeqAgent:
+    """按调用次数返回不同消息的假 agent，用来测"第一次不引用、第二次引用"。"""
+
+    def __init__(self, responses: list[list], *, runtime=None, emits: dict | None = None, boom: bool = False):
+        self.responses = responses
+        self.runtime = runtime
+        self.emits = emits or {}
+        self.boom = boom
+        self.calls = 0
+
+    def invoke(self, payload: dict, config: dict | None = None):
+        self.calls += 1
+        if self.calls == 1 and self.runtime is not None and self.emits:
+            self.runtime.emits.update(self.emits)
+        if self.boom and self.calls == 2:
+            raise RuntimeError("revision exploded")
+        index = min(self.calls - 1, len(self.responses) - 1)
+        return {"messages": list(payload["messages"]) + self.responses[index]}
+
+
+def _runtime() -> SimpleNamespace:
+    return SimpleNamespace(stats={"executions": 0}, emits={})
+
+
+def _session(settings, directory):
+    from sandbox_agent.trace import Tracer
+
+    return SimpleNamespace(
+        settings=settings,
+        directory=directory,
+        tracer=Tracer(directory / "trace.jsonl", "sid"),
+        runtime=_runtime(),
+        uploads={},
+        pinned_skills=set(),
+        turn_seq=0,
+        ensure_runtime=lambda **_: True,
+        attachment_note=lambda: "",
+    )
+
+
+def _tool_msg() -> object:
+    from langchain_core.messages import ToolMessage
+
+    return ToolMessage(content="── 已登记结果 ──\n- total = 2815766", tool_call_id="c1")
+
+
+def _ai_call() -> object:
+    from langchain_core.messages import AIMessage
+
+    return AIMessage(content="", tool_calls=[{"name": "run_python", "args": {"code": "x"}, "id": "c1"}])
+
+
+def test_revision_triggers_when_emitted_but_not_referenced(settings: Settings, tmp_path: Path) -> None:
+    from langchain_core.messages import AIMessage
+
+    session = _session(settings, tmp_path)
+    agent = _SeqAgent(
+        [
+            [_ai_call(), _tool_msg(), AIMessage(content="总额 2,815,766 元。")],
+            [AIMessage(content="总额 [[total]] 元。")],
+        ],
+        runtime=session.runtime,
+        emits={"total": 2815766},
+    )
+
+    outcome = execute_turn(session, agent, [], "总额多少？")
+
+    assert agent.calls == 2, "应当触发一次返工"
+    assert outcome.rewrites == 1
+    assert outcome.answer == "总额 2,815,766 元。"
+
+
+def test_no_revision_when_answer_already_cites(settings: Settings, tmp_path: Path) -> None:
+    from langchain_core.messages import AIMessage
+
+    session = _session(settings, tmp_path)
+    agent = _SeqAgent(
+        [[_ai_call(), _tool_msg(), AIMessage(content="总额 [[total]] 元。")]],
+        runtime=session.runtime,
+        emits={"total": 2815766},
+    )
+
+    outcome = execute_turn(session, agent, [], "总额多少？")
+
+    assert agent.calls == 1
+    assert outcome.rewrites == 0
+
+
+def test_no_revision_without_emits(settings: Settings, tmp_path: Path) -> None:
+    from langchain_core.messages import AIMessage
+
+    session = _session(settings, tmp_path)
+    agent = _SeqAgent([[_ai_call(), AIMessage(content="总额 2,815,766 元。")]])
+
+    outcome = execute_turn(session, agent, [], "总额多少？")
+
+    assert agent.calls == 1
+    assert outcome.rewrites == 0
+    assert "2,815,766" in outcome.answer
+
+
+def test_revision_failure_keeps_first_answer(settings: Settings, tmp_path: Path) -> None:
+    """返工是补救手段，它自己出错时不能把首答也弄丢。"""
+    from langchain_core.messages import AIMessage
+
+    session = _session(settings, tmp_path)
+    agent = _SeqAgent(
+        [[_ai_call(), _tool_msg(), AIMessage(content="总额 2,815,766 元。")]],
+        runtime=session.runtime,
+        emits={"total": 2815766},
+        boom=True,
+    )
+
+    outcome = execute_turn(session, agent, [], "总额多少？")
+
+    assert agent.calls == 2
+    assert outcome.rewrites == 0
+    assert outcome.error is None
+    assert outcome.answer == "总额 2,815,766 元。"
+
+
+def test_revision_can_be_disabled(settings: Settings, tmp_path: Path) -> None:
+    from langchain_core.messages import AIMessage
+
+    session = _session(settings.model_copy(update={"emit_rewrite": False}), tmp_path)
+    agent = _SeqAgent(
+        [[_ai_call(), _tool_msg(), AIMessage(content="总额 2,815,766 元。")]],
+        runtime=session.runtime,
+        emits={"total": 2815766},
+    )
+
+    outcome = execute_turn(session, agent, [], "总额多少？")
+
+    assert agent.calls == 1
+    assert outcome.rewrites == 0
+
+
+def test_resolve_scales_ratio_when_ref_is_followed_by_percent() -> None:
+    """模型登记的是比例（0.352），正文写 [[share]]%，应显示 35.2 而不是 0.35。"""
+    report = resolve_refs("占比 [[share]]%", {"share": 0.352})
+    assert report.text == "占比 35.2%"
+
+
+def test_resolve_keeps_small_decimal_without_percent() -> None:
+    report = resolve_refs("系数 [[k]]", {"k": 0.352})
+    assert report.text == "系数 0.352"

@@ -27,6 +27,18 @@ STATE_DIR = "/sandbox/state"
 # 技能脚本也必须清：复用容器里残留上一租户改过的脚本，下一个人会照原样执行
 SKILLS_DIR = "/sandbox/skills"
 
+# 预置进内核的 emit()：模型显式登记"名字 → 值"，宿主据此做精确校验。
+# 每次 open 都注入，内核重启后依然在；用 print + 固定前缀是为了不改任何文件约定。
+_EMIT_BOOTSTRAP = """\
+def emit(key, value):
+    \"\"\"把计算结果登记给宿主：会出现在回显的「已登记结果」里，也写入轨迹。\"\"\"
+    try:
+        value = value.item()  # numpy/pandas 标量转原生类型；否则宿主拿到的是 "np.int64(42)" 这种串
+    except AttributeError:
+        pass
+    print("@@EMIT@@ " + str(key) + "\\t" + repr(value))
+"""
+
 # 注意 ``[.]`` 的括号技巧：让 pkill/grep 的命令行自身不匹配这个模式，
 # 否则清理脚本会把执行它的那个 sh 一起杀掉。
 _RESET_SCRIPT = """\

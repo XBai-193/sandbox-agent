@@ -8,8 +8,11 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -23,6 +26,9 @@ from .sandbox.pool import LeaseTimeout
 from .sandbox.runtime import SandboxUnavailable
 from .session import Session
 from .skills import match_skills, scan_skills
+from .verify import _display, check_answer, resolve_refs
+
+logger = logging.getLogger(__name__)
 
 
 def _is_pinned_skill(message: Any) -> bool:
@@ -62,6 +68,258 @@ class TurnOutcome:
     error: str | None = None
     hint: str | None = None
     interrupted: bool = False
+    # 被清掉的不存在图表引用：上层可据此提示，不必再猜"图为什么没出来"
+    dropped_refs: list[str] = field(default_factory=list)
+    # 因"登记了却没引用"而触发的格式返工次数（0 或 1）
+    rewrites: int = 0
+
+
+_CHART_REF = re.compile(r"\[\[\s*(?:chart|artifact)\s*:\s*([^\]\n]+?)\s*\]\]", re.IGNORECASE)
+_CHART_JSON_SUFFIX = re.compile(r"\.chart\.json$", re.IGNORECASE)
+_FILE_SUFFIX = re.compile(r"\.[A-Za-z0-9]+$")
+_ARGS_PREVIEW = 200
+# 数字溯源最多回看多少条工具输出：太少会把"复述旧结论"误判成编造，
+# 太多会让证据池膨胀到"随便编个数都能撞上"
+_MAX_EVIDENCE_MESSAGES = 24
+
+
+def artifact_key(name: str) -> str:
+    """把产物名归一成比对键，规则与前端 ``ChatMessage.vue`` 的 ``artifactKey`` 一致。
+
+    前端的宽松匹配（去目录、去 ``.chart.json``、去扩展名、转小写）是为了容忍模型
+    写全名 / 只写主名 / 漏扩展名三种写法。这里刻意不收紧：宁可比对松一点，
+    也不要出现"模型写对了、系统却说图不存在"的误杀。
+    """
+    base = (name or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
+    base = _CHART_JSON_SUFFIX.sub("", base)
+    base = _FILE_SUFFIX.sub("", base)
+    return base.strip().lower()
+
+
+def prune_chart_refs(answer: str, available: Iterable[str]) -> tuple[str, list[str]]:
+    """删掉指向不存在产物的 ``[[chart:...]]``，返回 (清理后正文, 被删的引用)。
+
+    只删引用本身；整行只有这处引用时连行一起删，避免留下空段。
+    ``available`` 必须是**本会话产物全集**而不是本轮新增，否则跨轮引用历史图会被误删。
+    """
+    if "[[" not in answer:
+        return answer, []
+
+    keys = {artifact_key(item) for item in available if item}
+    missing: list[str] = []
+    kept: list[str] = []
+
+    for line in answer.splitlines():
+        if "[[" not in line:
+            kept.append(line)
+            continue
+
+        pieces: list[str] = []
+        cursor = 0
+        dropped_here = False
+        for match in _CHART_REF.finditer(line):
+            pieces.append(line[cursor : match.start()])
+            raw = match.group(1).strip()
+            if artifact_key(raw) in keys:
+                pieces.append(match.group(0))
+            else:
+                missing.append(raw)
+                dropped_here = True
+            cursor = match.end()
+        pieces.append(line[cursor:])
+        replaced = "".join(pieces)
+        if dropped_here and not replaced.strip():
+            continue
+        kept.append(replaced)
+
+    if not missing:
+        return answer, []
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip(), missing
+
+
+def summarize_usage(messages: Iterable[Any] | None) -> dict[str, int] | None:
+    """汇总本轮模型调用的 token 用量。provider 不返回 usage 时给 None，不伪造 0。"""
+    totals = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    found = False
+    for message in messages or []:
+        usage = getattr(message, "usage_metadata", None)
+        if not isinstance(usage, dict):
+            continue
+        values = {key: usage.get(key) for key in totals}
+        if not any(isinstance(value, int) for value in values.values()):
+            continue
+        found = True
+        for key, value in values.items():
+            if isinstance(value, int):
+                totals[key] += value
+    return totals if found else None
+
+
+def estimate_cost_usd(
+    tokens: dict[str, int] | None, price_in_per_mtok: float, price_out_per_mtok: float
+) -> float | None:
+    """按配置的单价估算本轮成本（美元）。
+
+    **没配单价或没有用量时返回 None**：自建 vLLM 的边际成本是 0，但写 0 会让
+    「成本未采集」和「成本真的为零」分不开；轨迹里缺字段才是诚实的表达。
+    """
+    if not tokens or (price_in_per_mtok <= 0 and price_out_per_mtok <= 0):
+        return None
+    cost = (
+        tokens.get("input_tokens", 0) / 1_000_000 * price_in_per_mtok
+        + tokens.get("output_tokens", 0) / 1_000_000 * price_out_per_mtok
+    )
+    return round(cost, 6)
+
+
+def summarize_tool_calls(messages: Iterable[Any] | None) -> list[dict[str, str]]:
+    """本轮工具调用序列（名 + 参数预览），用于事后还原"它到底做了什么"。"""
+    calls: list[dict[str, str]] = []
+    for message in messages or []:
+        for call in getattr(message, "tool_calls", None) or []:
+            args = call.get("args") or {}
+            try:
+                rendered = json.dumps(args, ensure_ascii=False, default=str)
+            except (TypeError, ValueError):
+                rendered = str(args)
+            calls.append({"name": str(call.get("name") or "?"), "args": rendered[:_ARGS_PREVIEW]})
+    return calls
+
+
+def _last_answer(messages: list[Any]) -> str:
+    """取最后一条非空 AI 文本——返工前后都要用同一套提取规则。"""
+    for message in reversed(messages):
+        if getattr(message, "type", "") == "ai":
+            text = normalize_content(message.content).strip()
+            if text:
+                return text
+    return ""
+
+
+def _revision_prompt(emits: dict[str, Any]) -> str:
+    items = "、".join(f"{key}（{_display(value)}）" for key, value in list(emits.items())[:10])
+    return (
+        "【格式返工】你登记了计算结果，但正文里一个都没有引用，这次核对无法生效。\n"
+        f"已登记：{items}\n"
+        "请重写回答：把正文里对应的数字改写成 [[名字]]（例如 [[total]]），**不要手写数字本身**；"
+        "结论、口径、结构保持不变，不要重新执行代码。"
+    )
+
+
+def _request_revision(
+    session: Session,
+    agent: Any,
+    trimmed: list[Any],
+    new_messages: list[Any],
+    emits: dict[str, Any],
+    *,
+    callbacks: Sequence[BaseCallbackHandler] | None = None,
+) -> tuple[list[Any], str] | None:
+    """要求模型按占位符格式重写一次。失败返回 None，调用方沿用首次回答。"""
+    try:
+        result = agent.invoke(
+            {"messages": [*trimmed, *new_messages, HumanMessage(content=_revision_prompt(emits))]},
+            config={
+                "recursion_limit": session.settings.max_steps,
+                "callbacks": list(callbacks or []),
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 - 返工失败不该吞掉已有结果
+        logger.warning("格式返工失败，沿用首次回答：%s", exc)
+        return None
+    messages = result.get("messages", [])
+    text = _last_answer(messages)
+    if not text:
+        return None
+    return messages, text
+
+
+def _clip(text: str, limit: int) -> str:
+    """轨迹里的问答按上限截断，并标明省略了多少——不静默丢内容。"""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"…[已省略 {len(text) - limit} 字符]"
+
+
+def probe_numbers(
+    answer: str,
+    messages: list[Any] | None,
+    *,
+    explain_derived: bool = False,
+) -> dict[str, object] | None:
+    """数字溯源探针：只统计、不拦截、不重试。
+
+    证据取**对话里最近若干条工具输出**，而不是只取本轮：模型能看到历史（history 就是发给它的
+    上下文），引用上一轮算出的总额是合法行为。只取本轮会让"复述旧结论"全部变成假警报——
+    实测 14 轮里有 5 个未命中属于这类。
+    """
+    tool_texts = [
+        str(getattr(message, "content", ""))
+        for message in messages or []
+        if getattr(message, "type", "") == "tool"
+    ]
+    if not tool_texts:
+        return None
+    try:
+        return check_answer(
+            answer, tool_texts[-_MAX_EVIDENCE_MESSAGES:], explain_derived=explain_derived
+        ).as_dict()
+    except Exception as exc:  # noqa: BLE001 - 探针绝不能影响主流程
+        logger.warning("数字溯源探针失败（已忽略）：%s", exc)
+        return {"error": type(exc).__name__}
+
+
+def record_turn(
+    session: Session,
+    turn_id: int,
+    question: str,
+    *,
+    status: str,
+    duration_ms: int,
+    answer: str = "",
+    messages: list[Any] | None = None,
+    executions: int = 0,
+    error: str | None = None,
+    dropped_refs: list[str] | None = None,
+    number_check: dict[str, object] | None = None,
+    emit_check: dict[str, object] | None = None,
+) -> None:
+    """把一轮问答写进轨迹——这是"生产轨迹 → 评估资产"的唯一入口。
+
+    没有 question/answer，失败案例只能靠人复述；没有 token，成本无法归因到轮次；
+    没有失败分支的记录，"轨迹完整率"就永远到不了 100%。
+    """
+    limit = session.settings.trace_text_chars
+    tokens = summarize_usage(messages)
+    payload: dict[str, Any] = {
+        "turn_id": turn_id,
+        "status": status,
+        "model": session.settings.model,
+        "question": _clip(question, limit),
+        "answer": _clip(answer, limit),
+        "tool_calls": summarize_tool_calls(messages),
+        "executions": executions,
+        "duration_ms": duration_ms,
+        "tokens": tokens,
+    }
+    cost = estimate_cost_usd(
+        tokens,
+        session.settings.price_input_per_mtok,
+        session.settings.price_output_per_mtok,
+    )
+    if cost is not None:
+        payload["cost_usd"] = cost
+    if error:
+        payload["error"] = error[:300]
+    if dropped_refs:
+        payload["dropped_refs"] = dropped_refs
+    if number_check is not None:
+        payload["number_check"] = number_check
+    if emit_check is not None:
+        payload["emit_check"] = emit_check
+    session.tracer.event("turn", **payload)
 
 
 def snapshot_artifacts(session: Session) -> dict[Path, float]:
@@ -86,12 +344,23 @@ def execute_turn(
     on_wait: Callable[[Any], None] | None = None,
 ) -> TurnOutcome:
     # 先确保有容器：池可能满，排队发生在写历史之前，避免把半截问题留在 context 里
+    session.turn_seq += 1
+    turn_id = session.turn_seq
+    turn_started = time.perf_counter()
+
+    def turn_ms() -> int:
+        return int((time.perf_counter() - turn_started) * 1000)
+
     queued_at = time.perf_counter()
     try:
         session.ensure_runtime(on_wait=on_wait)
     except (SandboxUnavailable, LeaseTimeout) as exc:
+        error = f"沙箱不可用：{exc}"
+        record_turn(
+            session, turn_id, question, status="sandbox_unavailable", duration_ms=turn_ms(), error=error
+        )
         return TurnOutcome(
-            error=f"沙箱不可用：{exc}",
+            error=error,
             hint="稍后重试；若持续出现，检查 Docker 是否运行，并看 /api/health 的 pool 指标。",
             elapsed_s=round(time.perf_counter() - queued_at, 2),
         )
@@ -107,6 +376,10 @@ def execute_turn(
 
     executions_before = int(session.runtime.stats["executions"])
     artifacts_before = snapshot_artifacts(session)
+    # 本轮登记值只对本轮有效：不清空会让上一轮的旧值继续参与校验
+    runtime_emits = getattr(session.runtime, "emits", None)
+    if runtime_emits is not None:
+        runtime_emits.clear()
     started = time.perf_counter()
 
     def elapsed() -> float:
@@ -123,30 +396,94 @@ def execute_turn(
     except KeyboardInterrupt:
         if history and history[-1].type == "human":
             history.pop()  # 本轮没跑完，别把半截问题留在历史里
+        record_turn(session, turn_id, question, status="interrupted", duration_ms=turn_ms())
         return TurnOutcome(error="已中断本轮", interrupted=True, elapsed_s=elapsed())
     except Exception as exc:  # noqa: BLE001 - 单轮失败不应终止会话
         if history and history[-1].type == "human":
             history.pop()
+        error = f"{type(exc).__name__}: {str(exc)[:300]}"
+        record_turn(session, turn_id, question, status="error", duration_ms=turn_ms(), error=error)
         return TurnOutcome(
-            error=f"{type(exc).__name__}: {str(exc)[:300]}",
+            error=error,
             hint=explain_model_error(exc),
             elapsed_s=elapsed(),
         )
 
     messages = result.get("messages", [])
-    history.extend(message for message in messages[len(trimmed) :] if not _is_pinned_skill(message))
+    new_messages = messages[len(trimmed) :]
+    history.extend(message for message in new_messages if not _is_pinned_skill(message))
 
-    answer = ""
-    for message in reversed(messages):
-        if message.type == "ai":
-            answer = normalize_content(message.content).strip()
-            if answer:
-                break
+    answer = _last_answer(messages)
 
-    artifacts = changed_artifacts(artifacts_before, snapshot_artifacts(session))
+    artifacts_after = snapshot_artifacts(session)
+    artifacts = changed_artifacts(artifacts_before, artifacts_after)
+
+    # 图必须在"本轮确实产出了这个文件"的前提下才允许被引用。用会话全集而不是本轮新增，
+    # 否则跨轮引用上一轮生成的图会被误删。
+    root = session.directory / "artifacts"
+    available = {path.relative_to(root).as_posix() for path in artifacts_after}
+    cleaned, dropped = prune_chart_refs(answer, available)
+    if dropped and not cleaned.strip():
+        # 整条回答只有失效引用：把原文交给前端（它会显示"缺失"），也不要发一条空消息
+        cleaned = answer
+    if dropped:
+        logger.warning("本轮清掉 %d 处不存在的产物引用：%s", len(dropped), ", ".join(dropped))
+
+    # 回填登记值：把 [[名字]] 换成代码算出的值，并核对旁边写的数字是否自相矛盾
+    emitted = dict(getattr(session.runtime, "emits", {}) or {})
+    resolved = resolve_refs(cleaned, emitted)
+
+    # 格式返工：登记了结果却一个字都没引用，等于放弃了这次核对。只返工一次。
+    rewrites = 0
+    if emitted and resolved.replaced == 0 and session.settings.emit_rewrite:
+        revised = _request_revision(
+            session, agent, trimmed, new_messages, emitted, callbacks=callbacks
+        )
+        if revised is not None:
+            retry_messages, revised_text = revised
+            extra = retry_messages[len(trimmed) + len(new_messages) :]
+            history.extend(message for message in extra if not _is_pinned_skill(message))
+            new_messages = [*new_messages, *extra]
+            cleaned = revised_text
+            resolved = resolve_refs(cleaned, emitted)
+            rewrites = 1
+
+    if resolved.mismatched:
+        logger.warning("登记值与文中数字不一致：%s", "；".join(resolved.mismatched))
+    if resolved.missing:
+        logger.warning("回答引用了未登记的名字：%s", ", ".join(resolved.missing))
+    cleaned = resolved.text
+
+    executions = int(session.runtime.stats["executions"]) - executions_before
+    # 耗时在探针之前定格：探针是观测成本，不该算进用户体验到的延迟
+    duration_ms = turn_ms()
+    number_check = (
+        probe_numbers(cleaned, history, explain_derived=session.settings.number_check_derived)
+        if session.settings.number_check
+        else None
+    )
+    record_turn(
+        session,
+        turn_id,
+        question,
+        status="ok",
+        duration_ms=duration_ms,
+        answer=cleaned,
+        messages=new_messages,
+        executions=executions,
+        dropped_refs=dropped,
+        number_check=number_check,
+        emit_check=(
+            {"emitted": len(emitted), "rewrites": rewrites, **resolved.as_dict()}
+            if emitted
+            else None
+        ),
+    )
     return TurnOutcome(
-        answer=answer,
-        executions=int(session.runtime.stats["executions"]) - executions_before,
+        answer=cleaned,
+        executions=executions,
         elapsed_s=elapsed(),
         artifacts=artifacts,
+        dropped_refs=dropped,
+        rewrites=rewrites,
     )
