@@ -147,13 +147,14 @@ def test_specs_are_compiled_by_ai_to_echarts(lr) -> None:
 
 def test_runs_from_any_directory(lr, tmp_path: Path) -> None:
     """把技能整目录拷走、数据用绝对路径、输出用中文名——这是"装到别的 Agent"的最小复现。"""
+    paths = _ntn()  # 样本数据被 gitignore，CI 上与其他用例一致地跳过，而不是报错
     copied = tmp_path / "elsewhere" / "access-latency-report"
     shutil.copytree(SKILL_DIR, copied)
     out = tmp_path / "报告.html"
     code = lr.main(
         [
             "--input",
-            str(DATA / "ntn1.json"),
+            str(paths[0]),
             "--emit",
             "offline",
             "--out",

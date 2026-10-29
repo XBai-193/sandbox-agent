@@ -33,7 +33,7 @@
 
 ```bash
 uv run ruff check .                    # 风格与导入
-uv run pytest -q -m "not sandbox"      # 303 个，约 11 秒，不需要 Docker
+uv run pytest -q -m "not sandbox"      # 309 个，约 11 秒，不需要 Docker
 uv run pytest -q -m sandbox            # 12 个，需要 Docker 与已构建镜像
 ```
 
