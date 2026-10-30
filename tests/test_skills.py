@@ -171,6 +171,24 @@ def test_latency_skill_needs_trigger_phrase() -> None:
         assert match_skills(side_question, skills) == []
 
 
+def test_skill_description_stays_routing_sized() -> None:
+    """description 是每轮都进系统提示的**路由信息**，不是操作规程。
+
+    实测代价（2026-10-30）：338 字的"严格触发口令 + 反例清单"让模型在思考里反复自我推翻，
+    同一条口令被重复引用 12 次，直到把输出预算烧光（finish_reason=length、正文 0 字）。
+    详规应该写在 SKILL.md 正文里——正文只在命中后才被读取，不占每轮上下文。
+    """
+    root = Path(__file__).resolve().parents[1] / "skills"
+    if not root.is_dir():
+        pytest.skip("仓库没有 skills/ 目录")
+    settings = Settings(_env_file=None, skills_dir=root)
+    for skill in scan_skills(settings):
+        assert len(skill.description) <= 240, (
+            f"{skill.name} 的 description 有 {len(skill.description)} 字（上限 240）："
+            "路由信息写描述，判定细则写正文"
+        )
+
+
 def test_pin_is_recorded_once_per_session(tmp_path: Path) -> None:
     """同一会话不重复 pin：否则每轮注入一份技能全文，历史会被撑爆。"""
     from types import SimpleNamespace

@@ -15,6 +15,8 @@
 | 新增技能 | `README.md` §11.1，技能放 `skills/` |
 | 改沙箱 / 容器池 | `src/sandbox_agent/sandbox/`，先读 ADR-001/013/014 |
 | 改数字校验 / 占位符回填 | `src/sandbox_agent/verify.py`，ADR-017/018 |
+| 改截断续写 / 输出上限 | `src/sandbox_agent/runner.py` 的 `continue_if_truncated`，ADR-019 |
+| 改思考内容展示 | `src/sandbox_agent/agent.py` 的 `ReasoningChatModel`，ADR-020 |
 | 改轨迹字段 | `src/sandbox_agent/runner.py` 的 `record_turn`，ADR-016 |
 | 查历史决策 | `docs/adr.md` |
 
@@ -33,7 +35,7 @@
 
 ```bash
 uv run ruff check .                    # 风格与导入
-uv run pytest -q -m "not sandbox"      # 309 个，约 11 秒，不需要 Docker
+uv run pytest -q -m "not sandbox"      # 333 个，约 14 秒，不需要 Docker
 uv run pytest -q -m sandbox            # 12 个，需要 Docker 与已构建镜像
 ```
 

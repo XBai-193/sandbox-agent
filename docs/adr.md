@@ -358,6 +358,18 @@ matplotlib 保留给箱线图、热力图、多子图、3D 等 ECharts 表达力
 - **零依赖自建 skill 加载器**：约 170 行可控，但会得到一份不兼容 Agent Skills 规范的私有格式；  
   仅作为 deepagents 出问题时的降级预案（把 `SkillsMiddleware` vendor 进 `src/sandbox_agent/vendor/`）。
 
+### 追加（2026-10-30）：description 只写"路由信息"，判定细则写正文
+
+`access-latency-report` 的 description 一度写到 338 字，塞进了"触发口令严格限定 + 四条反例清单"。
+实测（同一问题、`temperature=0`、`reasoning_effort=medium`）：模型在思考里把同一条口令**重复引用 12 次**，
+依次得出"不命中 → 但意图明显符合 → 不命中"，直到把 8000 token 输出预算烧光
+（`finish_reason=length`、正文只剩 209 字）。把描述压到 92 字、细则移进正文后，同一问题思考 236-254 字、
+一次判定即进入执行（`finish=stop`）。
+
+约定：**description 只回答"这个技能做什么、什么时候用"（≤240 字）；判定细则、反例、口径全部写进
+SKILL.md 正文**——正文只在命中后才被读取，不占每轮上下文，也不会诱导模型逐条比对。
+`tests/test_skills.py::test_skill_description_stays_routing_sized` 守住这条。
+
 ---
 
 ## ADR-016 轨迹记到「可回放」：代码正文 + stdout 尾部 + 每轮问答
@@ -581,3 +593,108 @@ emit("total", total)        # 宿主收到 @@EMIT@@ total<TAB>2815766
 
 这三条都没验证过，不做承诺。第 1 条相对最可行：它把"猜数字从哪来"变成"核对编号对不对"，
 判定是确定性的，且不依赖数值巧合。
+
+---
+
+## ADR-019 输出被截断时自动补发「继续」，不把半截旁白当最终回答
+
+**背景**：2026-10-29 实测（会话 `20261029-155514-0c11`）。用户问"主因各阶段出现次数和占比"，
+模型跑完 3 次执行后，第 5 次调用流式跑了 64 秒、本轮 `output_tokens=12451`（可见正文+代码仅约 1.5k，
+其余全是思考链），末条消息只剩 372 字旁白、**没有 tool_calls**。框架按"无工具调用 = 最终回答"正常收轮：
+`status=ok`、日志一行错误都没有，用户看到的是"任务做到一半停了"。
+
+**根因**：思考型模型（`qwen3.8-27b-nvfp4`）的 reasoning token 也计入 `max_tokens`。生成在
+"正文写完、工具调用将出未出"的边界触顶时，vLLM 会把**不完整的工具调用整个丢弃**。用同款请求卡边界复现：
+`finish_reason=length`、`content` 保留、`tool_calls` 为空——与线上形态逐字一致。
+
+**决策**：
+
+- `runner.continue_if_truncated`：末条 AI 消息 `finish_reason == "length"`（网关不返回该字段时用
+  `output_tokens` 顶格兜底）→ 自动补发一条「截断续写」HumanMessage 带完整历史继续跑。
+- 默认最多续 2 次（`MAX_CONTINUES`），可用 `CONTINUE_ON_TRUNCATION=0` 关闭；续写本身报错时沿用已有结果，
+  不让整轮失败。
+- 续写用尽仍截断 → 正文末尾附提示（"可回复「继续」接着做"）。不静默交付半截答案。
+- 轨迹 `turn` 事件新增 `llm_calls`（逐次 `finish_reason` + 用量）与 `truncation`（续写次数 / resolved）。
+  "总量看不出是哪一次调用被截断"是这次排查绕的最大弯路。
+- `.env` 默认 `MAX_TOKENS` 8192 → 16384（模型 `max_model_len=262144`，装得下）。
+
+**代价**：
+
+- 续写是一次完整上下文调用，贵；但只在截断时触发，正常轮次零额外调用（有回归用例守住）。
+- 「截断续写」提示会作为 HumanMessage 留在历史里；它让 ai→human→ai 的结构合法，也自带说明。
+- 这不是"修好模型"：`max_tokens` 再大也可能被更长的思考链吃满。守卫只是把"静默半途而废"
+  变成"自动续上，续不上就明确告知"。
+
+**否决**：
+
+- 只在 UI 提示"回复继续"：把成本转给用户，长任务上还会反复发生。
+- 关闭思考模式：思考链对分析质量有实际贡献（该轮 12k output token 里大部分是思考）。
+- 重试整个轮次：会重复已完成的执行，还可能丢掉内核里算好的变量。
+- 在 `policy.py` / `verify.py` 里拦：截断发生在模型网关侧，那两层拿不到 `finish_reason`。
+
+### 追加（2026-10-29 晚）：根因是 `reasoning_effort=xhigh`，不是"续写没关思考"
+
+上线 16384 与「自动继续」后，同一用户换个问法（`maxLatency` 编码与阶段词对不上）又触发截断，
+形态更糟：同一轮 3 次调用各生成满 16384 token（合计 57,162 output token）、每次约 2 分钟、
+正文只有约 100 字且三次几乎逐字相同，442 秒后只得到 187 字残句。
+
+**先怀疑续写，再做最小复现——结论反过来：不用续写、不用上下文，只要问同一句就会触发。**
+
+| 请求（只问"maxLatency 编码与 reason 对不上，分析原因并给验证方案"） | 耗时 | completion | reasoning | 正文 | 工具调用 |
+|---|---|---|---|---|---|
+| 基线（两次） | 42.7s | 4,096（顶格） | **4,096** | **0 字** | 无 |
+| `chat_template_kwargs.thinking_budget=256/512` | 42.7s | 4,096 | 4,096 | 0 字 | 无（模板忽略该变量） |
+| 用户消息追加 `/no_think` | 30.1s | 4,096 | 4,096 | 0 字（更糟） | 无 |
+| `reasoning_effort=low`（两次） | 17.5s | 1,797 | 593 | 2,237 字 | 正常 |
+| `reasoning_effort=medium` | 21.7s | 2,097 | 609 | 2,645 字 | 正常 |
+| `reasoning_effort=minimal` | — | — | — | — | 网关 400：只支持 xhigh/medium/low |
+
+**根因**：该网关的 `reasoning_effort` 默认是 **xhigh**（最大思考档）。思考型模型的 reasoning token
+计入 `max_tokens`，遇到语义矛盾的问题（字段编码与文本对不上）就会在思考链里反复验证，
+把整个输出预算耗光；正文与工具调用都无处安放，网关再把不完整的 tool_call 整个丢弃 →
+框架看到"没有工具调用"就收轮 → 日志无错误、任务半途而废。**这不是续写引入的，续写只是把它放大了 3 倍。**
+
+**决策（覆盖上一条"续写关思考"）**：
+
+- `.env` 设 `SANDBOX_AGENT_REASONING_EFFORT=medium`（`config.reasoning_effort` 默认空 = 不传，
+  保持对其它网关的中立）。实测常规问题 reasoning 都是 33、耗时 1.5s vs 1.7s，**medium 不掉速不掉质量**；
+  难题从"4096 全思考、0 字、无工具调用"变成"reasoning 462、正文 463 字、工具调用正常"。
+- **思考保持开启**：medium 仍是思考模式，只是不再无限膨胀；关思考反而更差（见上表）。
+- 撤掉"续写专用不思考智能体"（`build_continue_agent` / `Session.continue_agent` /
+  `CONTINUE_WITHOUT_THINKING`）：根因修好后它失去意义，续写沿用主智能体、同样带思考。
+- 「自动继续」降级为**罕见兜底**（`CONTINUE_ON_TRUNCATION`，默认最多 2 次，最后一次改「收尾」提示）；
+  正常路径不应再触发它。
+- `thinking_budget` 在本网关无效，留作记录，不要写进配置。
+
+---
+
+## ADR-020 思考内容只做前端展示：接非标准字段，但不进历史与轨迹
+
+**背景**：本机网关（vLLM 的 OpenAI 兼容端点）把思考链放在**非标准**的 `delta.reasoning`（不是
+`reasoning_content`）；langchain-openai 明确不提取第三方扩展字段，思考在进入框架前就被丢掉，
+只剩 usage 里的 `reasoning_tokens` 计数。用户侧表现是"模型思考的两分钟里页面一片空白"，
+分不清是在想、在等上游，还是已经卡死。
+
+**决策**：
+
+- `agent.ReasoningChatModel(ChatOpenAI)`：只重写 `_convert_chunk_to_generation_chunk`，
+  把 `delta.reasoning`（兼容标准的 `reasoning_content`）提升到 `additional_kwargs`；
+  工具调用分片、`stream_options`、`reasoning_effort` 全部继承父类。
+  `build_chat_model` 对 `openai:` 提供方直接构造该子类——`init_chat_model` 没法指定子类。
+- `server.TokenStream` 把思考发成独立的 SSE `reasoning` 事件，与正文 `token` 分离。
+- 前端折叠面板：默认收起，只显示"思考过程 · N 字 + 思考中…"；展开后只读。
+  展示上限 8000 字（超出只计数、不再追加正文），避免 xhigh 死循环把 DOM 撑爆。
+- 思考块**按 SSE 到达位置分段**：工具调用前的思考挂在该步骤顶部，最后一段落在最终正文之前；
+  每块独立折叠、默认全部收起，不再把整轮思考拼成一段堆在顶部。
+- **不写 `session.history`、不写 trace**：思考是草稿纸不是交付物，也避免把中间推理和
+  用户数据混进评估资产。
+
+**代价**：多一条 SSE 事件流（每轮数 KB，极端情况可达 60KB 量级，前端限长兜住）；
+字段名依赖网关实现，但两个常见名字都认，换网关不用改代码。
+
+**否决**：
+
+- 换 `langchain-qwq`（社区 beta，确实处理了 `delta.reasoning`）：为一个字段引入第三方包
+  和一套新的工具调用流式实现，风险远大于 30 行子类（见 ADR-019 追加的对比）。
+- 用 `ChatTongyi`（DashScope 原生协议）：不认内网 vLLM 的 OpenAI 兼容端点。
+- 把思考写进正文或轨迹：污染交付内容与评估数据。

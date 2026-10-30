@@ -8,11 +8,15 @@ import type {
   ArtifactItem,
   ChatMessage as ChatMessageType,
   FileItem,
+  ReasoningBlock,
   SessionInfo,
   StreamEvent,
 } from './types'
 
 const SUGGESTIONS = ['各区域销售额排名如何？', '6 月有没有异常？', '只看华南，画月度趋势图']
+
+/** 思考正文的展示上限：只影响界面，字数统计仍按全量累加 */
+const REASONING_LIMIT = 8000
 
 const session = ref<SessionInfo | null>(null)
 const files = ref<FileItem[]>([])
@@ -78,6 +82,39 @@ const canSend = computed(() => ready.value && !busy.value && input.value.trim().
 
 function uid(): string {
   return Math.random().toString(36).slice(2, 10)
+}
+
+/**
+ * 思考按到达位置分段：工具调用会把当前段"钉"到该步骤上，之后的新思考另起一块。
+ * 这样界面上看到的是"想一下 → 做一步 → 再想一下"，而不是整轮思考堆在顶部。
+ */
+function appendReasoning(target: ChatMessageType, text: string): void {
+  target.queued = undefined
+  let block = target.pendingReasoning
+  if (!block) {
+    block = { id: uid(), text: '', chars: 0, live: true }
+    target.pendingReasoning = block
+  }
+  block.live = true
+  block.chars += text.length
+  const room = REASONING_LIMIT - block.text.length
+  if (room > 0) block.text += text.slice(0, room)
+}
+
+/** 收轮时把最后一段思考从"进行中"转为"正文之前"的固定块。 */
+function settleReasoning(target: ChatMessageType): void {
+  const block: ReasoningBlock | undefined = target.pendingReasoning
+  if (!block) return
+  block.live = false
+  target.pendingReasoning = undefined
+  if (!target.trailingReasoning) {
+    target.trailingReasoning = block
+    return
+  }
+  const tail = target.trailingReasoning
+  tail.chars += block.chars
+  const room = REASONING_LIMIT - tail.text.length
+  if (room > 0) tail.text += block.text.slice(0, room)
 }
 
 function messageOf(error: unknown): string {
@@ -187,6 +224,10 @@ function applyEvent(target: ChatMessageType, event: StreamEvent): void {
       target.queued = undefined
       pushToken(target, event.text)
       return
+    case 'reasoning':
+      // 思考只作展示：服务端不写轨迹；每个连续片段独立成块，限长避免撑爆 DOM
+      appendReasoning(target, event.text)
+      break
     case 'code':
       target.streamingCode = event.code
       break
@@ -196,6 +237,7 @@ function applyEvent(target: ChatMessageType, event: StreamEvent): void {
       // 过程说明凭空消失，用户会以为内容被下一次调用吞掉了。
       // 先把缓冲刷进正文，再把这段话挂到即将插入的步骤上。
       flushTokenBuffer(target)
+      if (target.pendingReasoning) target.pendingReasoning.live = false
       target.tools.push({
         id: event.id,
         name: event.name,
@@ -204,8 +246,10 @@ function applyEvent(target: ChatMessageType, event: StreamEvent): void {
         purpose: event.purpose,
         target: event.target,
         narration: target.content.trim() || undefined,
+        reasoning: target.pendingReasoning,
         running: true,
       })
+      target.pendingReasoning = undefined
       target.content = ''
       target.streamingCode = undefined
       break
@@ -248,16 +292,19 @@ function applyEvent(target: ChatMessageType, event: StreamEvent): void {
       // 以服务端的最终文本为准，冲掉流式期间可能累积的偏差
       resetTokenBuffer()
       target.streamingCode = undefined
+      settleReasoning(target)
       target.content = event.content
       break
     case 'error':
       resetTokenBuffer()
       target.streamingCode = undefined
+      settleReasoning(target)
       target.error = event.message
       target.hint = event.hint
       break
     case 'done':
       resetTokenBuffer()
+      settleReasoning(target)
       target.queued = undefined
       target.executions = event.executions
       target.elapsed = event.elapsed_s

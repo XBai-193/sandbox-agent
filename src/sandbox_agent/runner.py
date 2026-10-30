@@ -21,6 +21,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import HumanMessage
 
 from .agent import normalize_content, trim_turns
+from .config import Settings
 from .errors import explain_model_error
 from .sandbox.pool import LeaseTimeout
 from .sandbox.runtime import SandboxUnavailable
@@ -72,6 +73,10 @@ class TurnOutcome:
     dropped_refs: list[str] = field(default_factory=list)
     # 因"登记了却没引用"而触发的格式返工次数（0 或 1）
     rewrites: int = 0
+    # 因输出上限截断而自动续写的次数（0 = 没发生）
+    continues: int = 0
+    # 续写用尽后仍以截断收尾：正文已附提示，上层无需再猜"为什么只做了一半"
+    truncated: bool = False
 
 
 _CHART_REF = re.compile(r"\[\[\s*(?:chart|artifact)\s*:\s*([^\]\n]+?)\s*\]\]", re.IGNORECASE)
@@ -81,6 +86,21 @@ _ARGS_PREVIEW = 200
 # 数字溯源最多回看多少条工具输出：太少会把"复述旧结论"误判成编造，
 # 太多会让证据池膨胀到"随便编个数都能撞上"
 _MAX_EVIDENCE_MESSAGES = 24
+
+# 截断续写：思考型模型会把 max_tokens 花在思考链上，正文写完、工具调用"将出未出"时被截断，
+# 而不完整的工具调用会被网关整个丢弃 → 框架看到"没有工具要调"就收轮，任务停在半路。
+CONTINUE_SOURCE = "truncation_continue"
+_CONTINUE_PROMPT = (
+    "【截断续写】上一条回复在输出上限处被截断，末尾的工具调用丢失了。"
+    "不要再复述分析、也不要重新论证已经查过的数据：直接从断点接着做——"
+    "要验证就调用 run_python（代码尽量短），已经能下结论就直接写结论。"
+)
+# 最后一次（或上一次原地打转）改成"收尾"：宁可给一个带缺口的结论，也不要再交半截计划
+_WRAPUP_PROMPT = (
+    "【截断收尾】续写仍没能在输出上限内完成。立刻停止分析、不要再调用工具："
+    "用不超过 200 字给出当前能确定的结论，并列出还缺什么数据或口径。"
+)
+_TRUNCATION_NOTE = "（本轮回答因单次输出上限被截断，可回复「继续」接着做）"
 
 
 def artifact_key(name: str) -> str:
@@ -155,6 +175,32 @@ def summarize_usage(messages: Iterable[Any] | None) -> dict[str, int] | None:
     return totals if found else None
 
 
+def summarize_llm_calls(messages: Iterable[Any] | None) -> list[dict[str, Any]]:
+    """逐次模型调用的收尾信号：finish_reason + 用量（含思考 token）。
+
+    只看本轮 token 总量回答不了"是哪一次调用被截断"；单列出来，
+    ``finish_reason=length`` 与 output_tokens 顶格一眼可见。
+    ``reasoning_tokens`` 用来识别"思考膨胀"：思考占比长期过半的轮次，
+    多半是规则判定或口径上在打转（实测一次技能触发判定把整个预算烧光）。
+    """
+    calls: list[dict[str, Any]] = []
+    for message in messages or []:
+        if getattr(message, "type", "") != "ai":
+            continue
+        meta = getattr(message, "response_metadata", None) or {}
+        usage = getattr(message, "usage_metadata", None) or {}
+        details = usage.get("output_token_details") or {}
+        calls.append(
+            {
+                "finish_reason": meta.get("finish_reason"),
+                "input_tokens": usage.get("input_tokens"),
+                "output_tokens": usage.get("output_tokens"),
+                "reasoning_tokens": details.get("reasoning"),
+            }
+        )
+    return calls
+
+
 def estimate_cost_usd(
     tokens: dict[str, int] | None, price_in_per_mtok: float, price_out_per_mtok: float
 ) -> float | None:
@@ -194,6 +240,104 @@ def _last_answer(messages: list[Any]) -> str:
             if text:
                 return text
     return ""
+
+
+def _last_ai(messages: Iterable[Any] | None) -> Any | None:
+    for message in reversed(list(messages or [])):
+        if getattr(message, "type", "") == "ai":
+            return message
+    return None
+
+
+def truncated_response(message: Any | None, max_tokens: int) -> bool:
+    """这条 AI 消息是不是"被输出上限截断"的收尾。
+
+    优先信 provider 的 ``finish_reason``；网关不给时才用 usage 顶格兜底——
+    思考型模型的 reasoning token 也计入 ``output_tokens``，顶格就意味着没有余量。
+    """
+    if message is None:
+        return False
+    meta = getattr(message, "response_metadata", None) or {}
+    reason = str(meta.get("finish_reason") or "").strip().lower()
+    if reason:
+        # OpenAI 兼容网关写 length；Anthropic 系写 max_tokens，同一个意思
+        return reason in {"length", "max_tokens"}
+    usage = getattr(message, "usage_metadata", None) or {}
+    output = usage.get("output_tokens")
+    return isinstance(output, int) and max_tokens > 0 and output >= max_tokens
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", "", text or "")
+
+
+def _same_content(left: str, right: str) -> bool:
+    """两段正文是否实质相同：续写换了不新内容，接着试也只是同样的截断。"""
+    a, b = _squash(left), _squash(right)
+    if not a or not b:
+        return a == b
+    return a == b or a.startswith(b) or b.startswith(a)
+
+
+def continue_if_truncated(
+    agent: Any,
+    messages: list[Any],
+    settings: Settings,
+    config: dict[str, Any],
+) -> tuple[list[Any], int, bool]:
+    """末条 AI 消息被截断时自动续写，把半截任务续完（兜底，不是主要机制）。
+
+    截断的典型形态是"正文完整 + tool_calls 为空"：网关把不完整的工具调用整个丢弃，
+    框架便把它当成最终回答正常收轮——用户看到任务做一半停了，日志里却什么都没有。
+
+    根因（2026-10-29 实测）：网关默认 ``reasoning_effort=xhigh``，遇到语义矛盾的问题
+    会把整个 ``max_tokens`` 烧进思考链。**源头修法是 ``REASONING_EFFORT=medium``**
+    （见 config.reasoning_effort）；这里只是"万一还截断"的兜底：
+    续写若原地打转（正文与上次实质相同），下一次改「收尾」提示，
+    至少给用户一个带缺口的结论，而不是又一份半截计划。
+
+    返回 ``(最新消息, 续写次数, 是否仍以截断收尾)``；续写失败时沿用已有结果，不抛错。
+    """
+    still = truncated_response(_last_ai(messages), settings.max_tokens)
+    if not settings.continue_on_truncation or settings.max_continues <= 0:
+        return messages, 0, still
+
+    continues = 0
+    stalled = False
+    previous = _last_answer(messages)
+    while still and continues < settings.max_continues:
+        continues += 1
+        # 最后一次、或上一次原地打转 → 改成收尾，别再把预算烧在同一个死循环上
+        wrap_up = stalled or continues >= settings.max_continues
+        prompt_text = _WRAPUP_PROMPT if wrap_up else _CONTINUE_PROMPT
+        logger.warning(
+            "输出被 max_tokens=%d 截断，%s（第 %d/%d 次）",
+            settings.max_tokens,
+            "改发「收尾」提示" if wrap_up else "自动补发「继续」",
+            continues,
+            settings.max_continues,
+        )
+        prompt = HumanMessage(content=prompt_text, additional_kwargs={"lc_source": CONTINUE_SOURCE})
+        try:
+            result = agent.invoke({"messages": [*messages, prompt]}, config=config)
+        except Exception as exc:  # noqa: BLE001 - 续写失败不该吞掉已有结果
+            logger.warning("自动续写失败，沿用截断前的回答：%s", exc)
+            return messages, continues, True
+        messages = list(result.get("messages") or messages)
+        still = truncated_response(_last_ai(messages), settings.max_tokens)
+        if not still:
+            break
+        current = _last_answer(messages)
+        if _same_content(previous, current):
+            if wrap_up:  # 收尾也还是原地打转，不必再来一次
+                logger.warning("收尾续写仍没有新内容，停止重试")
+                break
+            stalled = True
+            logger.warning("续写没有产生新内容，下一次改用「收尾」提示")
+        else:
+            stalled = False
+        previous = current
+    return messages, continues, still
 
 
 def _revision_prompt(emits: dict[str, Any]) -> str:
@@ -285,6 +429,7 @@ def record_turn(
     dropped_refs: list[str] | None = None,
     number_check: dict[str, object] | None = None,
     emit_check: dict[str, object] | None = None,
+    truncation: dict[str, object] | None = None,
 ) -> None:
     """把一轮问答写进轨迹——这是"生产轨迹 → 评估资产"的唯一入口。
 
@@ -319,6 +464,12 @@ def record_turn(
         payload["number_check"] = number_check
     if emit_check is not None:
         payload["emit_check"] = emit_check
+    # 逐次调用的 finish_reason/用量：截断是"哪一次调用"的事，只有总量看不出来
+    calls = summarize_llm_calls(messages)
+    if calls:
+        payload["llm_calls"] = calls
+    if truncation is not None:
+        payload["truncation"] = truncation
     session.tracer.event("turn", **payload)
 
 
@@ -385,14 +536,12 @@ def execute_turn(
     def elapsed() -> float:
         return round(time.perf_counter() - started, 2)
 
+    config: dict[str, Any] = {
+        "recursion_limit": session.settings.max_steps,
+        "callbacks": list(callbacks or []),
+    }
     try:
-        result = agent.invoke(
-            payload,
-            config={
-                "recursion_limit": session.settings.max_steps,
-                "callbacks": list(callbacks or []),
-            },
-        )
+        result = agent.invoke(payload, config=config)
     except KeyboardInterrupt:
         if history and history[-1].type == "human":
             history.pop()  # 本轮没跑完，别把半截问题留在历史里
@@ -409,7 +558,9 @@ def execute_turn(
             elapsed_s=elapsed(),
         )
 
-    messages = result.get("messages", [])
+    messages = list(result.get("messages", []))
+    # 截断守卫要在取回答之前跑：续写出来的内容才是本轮最终答复
+    messages, continues, truncated = continue_if_truncated(agent, messages, session.settings, config)
     new_messages = messages[len(trimmed) :]
     history.extend(message for message in new_messages if not _is_pinned_skill(message))
 
@@ -453,6 +604,10 @@ def execute_turn(
     if resolved.missing:
         logger.warning("回答引用了未登记的名字：%s", ", ".join(resolved.missing))
     cleaned = resolved.text
+    if truncated:
+        # 续写用尽仍被截断：正文附提示，用户知道该回一句「继续」，不必猜是不是坏了
+        logger.warning("自动续写 %d 次后仍以截断收尾，正文已附提示", continues)
+        cleaned = f"{cleaned}\n\n{_TRUNCATION_NOTE}".strip()
 
     executions = int(session.runtime.stats["executions"]) - executions_before
     # 耗时在探针之前定格：探针是观测成本，不该算进用户体验到的延迟
@@ -478,6 +633,9 @@ def execute_turn(
             if emitted
             else None
         ),
+        truncation=(
+            {"continues": continues, "resolved": not truncated} if (continues or truncated) else None
+        ),
     )
     return TurnOutcome(
         answer=cleaned,
@@ -486,4 +644,6 @@ def execute_turn(
         artifacts=artifacts,
         dropped_refs=dropped,
         rewrites=rewrites,
+        continues=continues,
+        truncated=truncated,
     )

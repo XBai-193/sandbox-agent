@@ -961,3 +961,76 @@ button {
     display: none;
   }
 }
+
+/* 模型思考过程：默认折叠，只给一行摘要；展开后只读展示，不参与正文排版 */
+.reasoning {
+  margin: 0 0 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: rgba(91, 140, 255, 0.04);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+/* 思考块挂在工具步骤内部时收紧间距，保持"想一步、做一步"的连续感 */
+.tool-step > .reasoning {
+  margin-bottom: 4px;
+}
+
+.reasoning-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 5px 10px;
+  background: none;
+  border: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  text-align: left;
+}
+
+.reasoning-head:hover {
+  color: var(--text);
+}
+
+.reasoning-caret {
+  font-size: 10px;
+  color: var(--muted-2);
+}
+
+.reasoning-count {
+  color: var(--muted-2);
+}
+
+.reasoning-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  color: var(--accent);
+  font-size: 10.5px;
+}
+
+.reasoning-live .spinner {
+  width: 10px;
+  height: 10px;
+  border-width: 1.5px;
+}
+
+.reasoning-body {
+  margin: 0;
+  padding: 6px 11px 9px;
+  max-height: 260px;
+  overflow: auto;
+  border-top: 1px dashed var(--border-soft);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.reasoning-omitted {
+  color: var(--muted-2);
+}

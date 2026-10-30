@@ -12,6 +12,7 @@ from typing import Any
 from langchain.agents import create_agent
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import BaseMessage
+from langchain_openai import ChatOpenAI
 
 from .config import Settings
 from .prompts import SKILL_RULES, SYSTEM_PROMPT
@@ -20,6 +21,39 @@ from .skills import build_skills_middleware
 from .tools import build_tools
 
 logger = logging.getLogger(__name__)
+
+
+class ReasoningChatModel(ChatOpenAI):
+    """ChatOpenAI + 把网关的非标准"思考"字段接出来。
+
+    vLLM 的 OpenAI 兼容端点把思考链放在 ``delta.reasoning``（不是标准的
+    ``reasoning_content``），而 langchain-openai 明确不提取第三方扩展字段——
+    思考内容在进入框架前就被丢掉，只留下 usage 里的 reasoning token 计数。
+    这里只补这一件事：两种字段名都映射到 ``additional_kwargs["reasoning_content"]``，
+    工具调用、usage、stream_options 等行为全部沿用父类。
+
+    不做这个映射的后果是"思考期间前端一片空白"：用户只看到转圈，分不清是在想、
+    在等上游，还是已经卡死。
+    """
+
+    def _convert_chunk_to_generation_chunk(
+        self,
+        chunk: dict,
+        default_chunk_class: type,
+        base_generation_info: dict | None,
+    ) -> Any:
+        generation = super()._convert_chunk_to_generation_chunk(
+            chunk, default_chunk_class, base_generation_info
+        )
+        if generation is None:
+            return None
+        choices = chunk.get("choices") or []
+        if choices:
+            delta = choices[0].get("delta") or {}
+            piece = delta.get("reasoning") or delta.get("reasoning_content")
+            if piece:
+                generation.message.additional_kwargs["reasoning_content"] = piece
+        return generation
 
 
 def build_chat_model(settings: Settings) -> Any:
@@ -33,11 +67,21 @@ def build_chat_model(settings: Settings) -> Any:
         # 流式响应默认不带 usage，必须显式要（OpenAI 的 stream_options.include_usage），
         # 否则 AIMessage.usage_metadata 为空、轨迹里的 tokens 永远是 null
         kwargs["stream_usage"] = settings.stream_usage
+    if settings.reasoning_effort:
+        # 思考档位（OpenAI 兼容字段）。网关默认 xhigh：遇到语义矛盾的问题会把整个
+        # max_tokens 烧进思考链，正文与工具调用都没地方放（实测 4096/4096、正文 0 字）
+        kwargs["reasoning_effort"] = settings.reasoning_effort
     api_key = settings.resolve_api_key()
     if api_key:
         kwargs["api_key"] = api_key
     if settings.model_base_url:
         kwargs["base_url"] = settings.model_base_url
+
+    provider, _, name = settings.model.partition(":")
+    if provider == "openai":
+        # 走子类而不是 init_chat_model：只多一步"把非标准 reasoning 字段接出来"，
+        # 其余行为与 ChatOpenAI 完全一致（init_chat_model 没法指定子类）
+        return ReasoningChatModel(model=name or settings.model, **kwargs)
     return init_chat_model(settings.model, **kwargs)
 
 

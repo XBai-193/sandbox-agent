@@ -267,8 +267,9 @@ def run_turn(
     else:
         console.print("[yellow]模型没有给出文本回复（可能只调用了工具），可以继续追问。[/yellow]")
     _print_artifacts(outcome.artifacts, console)
+    continues = f" · 自动续写 {outcome.continues} 次" if outcome.continues else ""
     console.print(
-        f"[dim]本轮 {outcome.executions} 次执行 · {outcome.elapsed_s:.1f}s · "
+        f"[dim]本轮 {outcome.executions} 次执行{continues} · {outcome.elapsed_s:.1f}s · "
         f"轨迹 {session.tracer.path.name}[/dim]\n"
     )
 

@@ -129,13 +129,28 @@ class TokenStream(BaseCallbackHandler):
         self._emit = emit
         self._buffers: dict[int, str] = {}
 
+    def on_llm_start(self, serialized: dict[str, Any], prompts: list[str], **kwargs: Any) -> None:
+        """每次模型调用都重置缓冲：工具调用的 index 每次从 0 重新编号。
+
+        不重置的话，上一次调用被截断留下的半截工具参数会拼到下一次的 code 预览上
+        （自动续写触发时必然发生），前端会看到一段缝合怪代码。
+        """
+        self._buffers.clear()
+
     def on_llm_new_token(self, token: str, **kwargs: Any) -> None:
         if token:
             self._emit("token", {"text": token})
 
-        # 回调给的是 ChatGenerationChunk，tool_call_chunks 在它的 .message 上
+        # 回调给的是 ChatGenerationChunk，tool_call_chunks / reasoning 都在它的 .message 上
         generation = kwargs.get("chunk")
         message = getattr(generation, "message", generation)
+
+        # 思考内容：模型子类把网关的 delta.reasoning 提升到了 additional_kwargs（见 agent.py）。
+        # 只发事件、不进正文——正文仍以 token/message 事件为准，避免思考混进交付内容
+        reasoning = (getattr(message, "additional_kwargs", None) or {}).get("reasoning_content")
+        if reasoning:
+            self._emit("reasoning", {"text": reasoning})
+
         for piece in getattr(message, "tool_call_chunks", None) or []:
             index = int(piece.get("index") or 0)
             fragment = piece.get("args") or ""
@@ -395,8 +410,9 @@ def create_app(
                     emit("error", {"message": outcome.error, "hint": outcome.hint or ""})
                 else:
                     logger.info(
-                        "本轮完成 · %d 次执行 · %.1fs · 回答 %d 字",
+                        "本轮完成 · %d 次执行%s · %.1fs · 回答 %d 字",
                         outcome.executions,
+                        f" · 自动续写 {outcome.continues} 次" if outcome.continues else "",
                         outcome.elapsed_s,
                         len(outcome.answer),
                     )

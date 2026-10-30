@@ -67,6 +67,28 @@ class Settings(BaseSettings):
             "设成等于模型的 max_model_len 会让输入预算变成 0（vLLM 直接 400）。"
         ),
     )
+    continue_on_truncation: bool = Field(
+        default=True,
+        description=(
+            "模型因输出上限被截断（finish_reason=length）时自动补发「继续」，把半截任务续完。"
+            "思考型模型的 reasoning token 也计入 max_tokens，正文写完、工具调用将出未出时会被截断，"
+            "而不完整的工具调用会被网关整个丢弃——关掉这个开关就只剩「复盘时才发现」"
+        ),
+    )
+    max_continues: int = Field(
+        default=2, ge=0, le=5, description="单轮最多自动续写几次（0 = 只检测不续写）"
+    )
+    reasoning_effort: str = Field(
+        default="",
+        description=(
+            "思考档位（OpenAI 兼容字段 reasoning_effort）。空 = 不传、用网关默认值。"
+            "本机网关支持 low / medium / xhigh，**默认 xhigh**：遇到语义矛盾的问题"
+            "（如字段编码与文本对不上）会把整个 max_tokens 烧进思考链，"
+            "实测 4096/4096 全是 reasoning、正文 0 字、工具调用被丢弃；"
+            "改 medium 后同题 reasoning 462、正文 463 字、工具调用正常，"
+            "常规问题 reasoning 都是 33，速度与 xhigh 无差别"
+        ),
+    )
     price_input_per_mtok: float = Field(
         default=0.0,
         ge=0.0,

@@ -390,6 +390,12 @@ bash scripts/sandbox_shell.sh                                          # macOS /
 - **截断策略分方向**：stdout 留头部（结果表格），stderr 留尾部（异常类型和最后一行）。
 - **空输出有提示**：成功但没 print 时，明确告诉模型"不打印就等于没算"。
 - **产物逐条列出**：给出本机绝对路径，方便用户直接打开。
+- **模型输出被截断也算异常**：思考型模型的 reasoning token 计入 `max_tokens`。**根因是思考档位**：
+  网关默认 `reasoning_effort=xhigh`，遇到"字段编码与文本对不上"这类语义矛盾会在思考链里反复验证，
+  把整个预算耗光（实测 4096/4096 全是 reasoning、正文 0 字），网关再把未写完的工具调用整个丢弃，
+  框架就按"没有工具调用"正常收轮。**修法是把档位降到 `medium`**（`REASONING_EFFORT`，思考仍然开），
+  常规问题无差别；`continue_if_truncated` 只作罕见兜底（`finish_reason=length` → 续写，
+  最后一次改「收尾」提示）。轨迹 `turn.llm_calls` 逐次记录 `finish_reason` 与用量（ADR-019）。
 
 ---
 
@@ -497,6 +503,9 @@ skills/ai-to-echarts/
 
 1. 系统提示只注入 `name + description`；模型匹配后才用 `read_file('/skills/<name>/SKILL.md', limit=1000)`
    读全文（`SkillsMiddleware` 的渐进披露，来自 deepagents）。
+   **描述只写"做什么 + 什么时候用"（≤240 字）**：判定细则、反例清单、口径都写正文——
+   描述是每轮都进系统提示的路由信息，写长了会诱导模型逐条比对（实测 338 字的严格触发规则让模型
+   在思考里把同一口令重复引用 12 次，直到烧光输出预算）。
 2. 用户问题命中 `metadata.keywords` 时会**强制 pin** 一次正文（`runner.skills_to_pin`），
    保证小模型也不会跳过；pin 注入的消息不写回历史，每个技能每会话只 pin 一次。
    **关键词要写"口令级"的完整短语**（`access-latency-report` 只登记「接入时延分析」）：
@@ -580,7 +589,8 @@ uv run sandbox-agent-web --cleanup
 | ----- | ----------------------------------------------------------------------------------- |
 | 会话    | `POST /api/sessions` 只登记（不建容器）；首次提问/上传时向池租容器。池满排队 60s，超时给明确错误                       |
 | 上传    | multipart 流式落盘 + 50 MB 上限 + 扩展名白名单，再拷进 `/sandbox/data` 并校验字节数                       |
-| 多轮对话  | `POST /messages` 返回 SSE：`tool_start` → `tool_end` → `artifact` → `message` → `done` |
+| 多轮对话  | `POST /messages` 返回 SSE：`token`/`reasoning` 逐字流 → `tool_start` → `tool_end` → `artifact` → `message` → `done` |
+| 思考过程  | 网关的 `delta.reasoning`（非标准字段）由模型子类提到 `additional_kwargs`，SSE 单发 `reasoning` 事件；前端按到达位置分段，思考块跟着对应执行步骤走，每块默认收起（ADR-020） |
 | 执行轨迹  | 工具调用实时推给前端；`run_python` 连同**将要执行的代码**一起下发，等宽字体 + 轻量语法高亮，超过 12 行可展开                  |
 | 流式输出  | `streaming=True`：答案逐 token 追加；工具参数以"生成代码"块边生成边显示（实测首个代码片段比首个答案 token 早 2.7s）        |
 | 产物    | `GET /artifacts/{name}` 直接服务本机文件，前端内联预览图片 + 下载                                      |

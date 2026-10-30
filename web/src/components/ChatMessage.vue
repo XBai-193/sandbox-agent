@@ -4,6 +4,7 @@ import { marked } from 'marked'
 import { computed, reactive } from 'vue'
 
 import ArtifactCard from './ArtifactCard.vue'
+import ReasoningBlock from './ReasoningBlock.vue'
 import { highlightPython } from '@/highlight'
 import type { ArtifactItem, ChatMessage, ToolStep } from '@/types'
 
@@ -153,12 +154,15 @@ const streamingHtml = computed(() => highlightPython(props.message.streamingCode
 const hasRunningTool = computed(() => props.message.tools.some((step) => step.running))
 
 // 有代码在生成/执行时，代码块自己会显示状态，不再重复一句"正在分析"
+// 有思考内容时由思考面板承担"正在想"的反馈，避免两个转圈叠在一起
 const showThinking = computed(
   () =>
     props.message.pending &&
     !props.message.content &&
     !props.message.streamingCode &&
-    !hasRunningTool.value,
+    !hasRunningTool.value &&
+    !props.message.pendingReasoning &&
+    !props.message.trailingReasoning,
 )
 </script>
 
@@ -187,6 +191,9 @@ const showThinking = computed(
               failed: !step.running && step.ok === false,
             }"
           >
+            <!-- 模型为什么走这一步：贴在该步骤顶部，默认收起 -->
+            <ReasoningBlock v-if="step.reasoning" :block="step.reasoning" />
+
             <div v-if="step.narration" class="tool-narration">{{ step.narration }}</div>
 
             <div class="tool-line">
@@ -246,6 +253,18 @@ const showThinking = computed(
           </div>
         </div>
 
+        <!-- 工具之间的新思考：先显示在上一段执行之后，下一次工具调用时再归入该步骤 -->
+        <ReasoningBlock
+          v-if="message.pendingReasoning"
+          :block="message.pendingReasoning"
+          :live="
+            message.pendingReasoning.live &&
+            !message.content &&
+            !message.streamingCode &&
+            !hasRunningTool
+          "
+        />
+
         <!-- 模型正在生成下一个工具调用的代码：排在已有步骤之后，保持时间顺序 -->
         <div v-if="message.streamingCode" class="tool-step running">
           <div class="tool-line">
@@ -267,8 +286,11 @@ const showThinking = computed(
           <span v-else>正在分析数据，模型会先看结构再计算…</span>
         </div>
 
+        <!-- 最后一段思考：落在最终回答之前，而不是回到消息顶部 -->
+        <ReasoningBlock v-if="message.trailingReasoning" :block="message.trailingReasoning" />
+
         <!-- 正文按 [[chart:...]] 占位符切成片段：图紧跟它支撑的那段结论 -->
-        <template v-else-if="message.content">
+        <template v-if="message.content">
           <template v-for="(segment, index) in segments" :key="index">
             <div v-if="segment.html" class="md" v-html="segment.html"></div>
             <div v-else-if="segment.artifact" class="md-artifact">
