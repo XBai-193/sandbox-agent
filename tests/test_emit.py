@@ -128,6 +128,48 @@ def test_resolve_counts_each_replacement() -> None:
     assert report.replaced == 3
 
 
+# ---------------------------------------------------------------- 中文键回归
+# 2026-10-30 实测（小米财报会话）：模型在中文场景自发用中文起名，44 个键全中文；
+# 旧版 _REF 的 [A-Za-z0-9_]+ 把中文占位符整个跳过——不替换、不报 missing，静默失效。
+
+
+def test_resolve_replaces_chinese_ref() -> None:
+    """真实事故的最小复现：中文键登记成功，正文引用也必须是中文占位符。"""
+    report = resolve_refs(
+        "总收入 [[总收入_2026Q2]] 亿元（同比 [[总收入同比]]%）",
+        {"总收入_2026Q2": 1036.2, "总收入同比": -2.1},
+    )
+    assert report.replaced == 2
+    assert report.text == "总收入 1,036.2 亿元（同比 -2.1%）"
+    assert report.clean
+
+
+def test_resolve_reports_missing_for_unknown_chinese_ref() -> None:
+    """正则必须"看得见"中文占位符，未登记才能进 missing，而不是被静默跳过。"""
+    report = resolve_refs("见 [[未知指标]] 一节", {"总收入": 1})
+    assert report.text == "见 [[未知指标]] 一节"
+    assert report.missing == ("未知指标",)
+    assert not report.clean
+
+
+def test_resolve_flags_contradicting_literal_on_chinese_ref() -> None:
+    """交叉核对同样要覆盖中文占位符：文中手写的数与登记值矛盾必须被指出。"""
+    report = resolve_refs("总收入 218.58 万元（[[总收入]] 元）", {"总收入": 2815766})
+    assert not report.clean
+    assert report.mismatched and "2,815,766" in report.mismatched[0]
+
+
+def test_resolve_scales_chinese_ratio_with_percent() -> None:
+    report = resolve_refs("占比 [[汽车收入占比_2026Q2]]%", {"汽车收入占比_2026Q2": 0.2811})
+    assert report.text == "占比 28.11%"
+
+
+def test_resolve_ignores_spaced_chinese_name() -> None:
+    """名字中间带空格不是紧凑 token，整体不匹配——与旧版 ASCII 行为一致。"""
+    text = "总收入 [[总 收入]] 亿元"
+    assert resolve_refs(text, {"总 收入": 1}).text == text
+
+
 # ---------------------------------------------------------------- 格式返工
 
 

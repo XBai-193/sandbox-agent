@@ -289,8 +289,13 @@ def check_answer(
 
 # ---------------------------------------------------------------- 登记值回填
 
-# 只认 emit 名字，且必须排除 [[chart:xxx]] —— 那是产物占位符，由 prune_chart_refs 处理
-_REF = re.compile(r"\[\[\s*(?!(?:chart|artifact)\s*:)\s*([A-Za-z0-9_]+)\s*\]\]")
+# 只认 emit 名字，且必须排除 [[chart:xxx]] —— 那是产物占位符，由 prune_chart_refs 处理。
+# 名字类用排除法而不是 [A-Za-z0-9_]+ 白名单：模型在中文语境里自发用中文起名
+# （实测 2026-10-30 小米财报会话 44 个键全中文），而 emit 侧 parse_emits 的 key 本就
+# 不限字符集——白名单会把中文占位符整个跳过：不替换、不报 missing，回填静默失效。
+# 排除 `[`/`]`/`:`/空白：前两个防嵌套，`:` 与负前瞻一起双保险挡住 chart: 引用，
+# 空白保持"名字是紧凑 token"语义（[[总 收入]] 不匹配，与旧版 ASCII 行为一致）。
+_REF = re.compile(r"\[\[\s*(?!(?:chart|artifact)\s*:)\s*([^\[\]:\s]+)\s*\]\]")
 
 
 @dataclass(frozen=True, slots=True)
