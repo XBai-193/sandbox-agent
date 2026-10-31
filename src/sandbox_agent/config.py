@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import Field, SecretStr, ValidationInfo, field_validator
+from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 用户可能已在本机设置这些变量；按顺序回退，避免为了跑起来还要再导一遍 key。
@@ -223,8 +223,24 @@ class Settings(BaseSettings):
     )
 
     # ---------- 智能体 ----------
-    max_steps: int = Field(default=40, ge=4, description="单轮对话内 LangGraph 最大节点步数")
+    max_steps: int = Field(
+        default=100,
+        ge=4,
+        description=(
+            "单轮对话内 LangGraph 最大超级步数。注意**一次工具调用要吃 2 步**"
+            "（模型节点 + 工具节点），所以 100 步 ≈ 50 次工具调用。"
+            "实测「合并 5 个文件 + 出 5 张图」需要约 47 步，原默认 40 会整轮失败"
+        ),
+    )
     history_turns: int = Field(default=8, ge=1, description="发送给模型的历史轮数上限")
+    checkpoint_durability: Literal["exit", "async", "sync"] = Field(
+        default="exit",
+        description=(
+            "checkpointer 的写入时机。exit：一轮只写一次（与原「轮末落盘」语义一致）；"
+            "async：每步异步写（进程被杀的窗口更小，但 checkpoint 数量翻倍）；"
+            "sync：每步同步写，最稳也最慢"
+        ),
+    )
     max_upload_mb: int = Field(default=50, ge=1)
     max_sessions: int = Field(
         default=100,
@@ -236,6 +252,32 @@ class Settings(BaseSettings):
     # ---------- 路径 ----------
     data_dir: Path = Field(default=Path("data"), description="上传文件在本机的暂存目录")
     workspace_dir: Path = Field(default=Path("workspace"), description="产物与轨迹输出目录")
+
+    # ---------- 持久化（PostgreSQL，ADR-023）----------
+    pg_enabled: bool = Field(
+        default=False,
+        description="会话历史 / 轨迹 / 文件登记存 PostgreSQL；关闭时沿用 workspace/ 下的文件",
+    )
+    pg_dsn: SecretStr | None = Field(
+        default=None,
+        description="postgresql://user:pass@host:port/db；用 SecretStr 避免日志泄露密码",
+    )
+    pg_pool_min_size: int = Field(default=1, ge=0)
+    pg_pool_max_size: int = Field(
+        default=16,
+        ge=1,
+        description="必须 ≥ pool_size + 2：每轮要占 get_state 与 checkpoint 写入，轨迹还要一条连接",
+    )
+    pg_pool_timeout_s: float = Field(default=5.0, gt=0)
+    pg_app_name: str = Field(default="sandbox-agent", description="落到 application_name，便于 pg_stat_activity 排障")
+    pg_setup_on_start: bool = Field(
+        default=True,
+        description="启动时自动建表；关掉后由 DBA 预建（应用账号无 CREATE 权限时用）",
+    )
+    trace_backend: Literal["file", "pg", "both"] = Field(
+        default="file",
+        description="轨迹落盘方式。迁移期用 both 对账，稳定后切 pg",
+    )
 
     @field_validator("model")
     @classmethod
@@ -249,6 +291,15 @@ class Settings(BaseSettings):
         # 上游 PoolConfig 在 min_pool_size > max_pool_size 时直接抛 ValueError，这里先夹住
         limit = info.data.get("pool_size")
         return min(value, limit) if isinstance(limit, int) else value
+
+    @model_validator(mode="after")
+    def _require_dsn_when_enabled(self) -> Settings:
+        # 配置错误必须在启动时暴露，不要拖到第一个请求才 500
+        if self.pg_enabled and self.pg_dsn is None:
+            raise ValueError("启用 PostgreSQL 时必须配置 SANDBOX_AGENT_PG_DSN")
+        if self.pg_pool_min_size > self.pg_pool_max_size:
+            raise ValueError("pg_pool_min_size 不能大于 pg_pool_max_size")
+        return self
 
     def resolve_api_key(self) -> str | None:
         """优先使用显式配置，其次按常见环境变量回退。"""

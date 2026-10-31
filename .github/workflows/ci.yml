@@ -32,8 +32,8 @@ jobs:
       - name: Lint
         run: uv run --frozen ruff check .
 
-      # 只跑不需要 Docker 的测试。12 个 sandbox 用例要拉起真实容器与镜像，
-      # 放在本机验证（uv run pytest -m sandbox），不占用 CI 时间也不因 runner 环境漂移。
+      # 只跑不需要 Docker / PostgreSQL 的测试。12 个 sandbox 用例要拉起真实容器与镜像，
+      # pg 用例要连真实库（SANDBOX_AGENT_TEST_PG_DSN 未设置时会自动 skip），都在本机验证。
       # AGENTS.md 的新鲜度由 tests/test_agents_md.py 在这里一并守住。
       - name: Test
-        run: uv run --frozen pytest -q -m "not sandbox"
+        run: uv run --frozen pytest -q -m "not sandbox and not pg"

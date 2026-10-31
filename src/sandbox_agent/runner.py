@@ -16,17 +16,20 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, RemoveMessage
+from langgraph.errors import GraphRecursionError
 
-from .agent import normalize_content, trim_turns
+from .agent import normalize_content, thread_prune_ids
 from .config import Settings
 from .errors import explain_model_error
 from .sandbox.pool import LeaseTimeout
 from .sandbox.runtime import SandboxUnavailable
 from .session import Session
 from .skills import match_skills, scan_skills
+from .turns import CONTINUE_SOURCE, PINNED_SOURCE, REVISION_SOURCE, is_real_turn_start
 from .verify import _display, check_answer, resolve_refs
 
 logger = logging.getLogger(__name__)
@@ -35,11 +38,11 @@ logger = logging.getLogger(__name__)
 def _is_pinned_skill(message: Any) -> bool:
     """``SkillsMiddleware`` 的 pinned 正文是以 HumanMessage 形式插进对话的。
 
-    这类消息只服务于"本轮把口径喂给模型"，不该沉淀进历史——否则每轮一份，
-    几轮就把上下文占满，而且模型会看到重复三遍的同一段说明。
+    这类消息只服务于"本轮把口径喂给模型"：它本轮可见，**下一轮开头会被删掉**，
+    也不进回看视图。留在 thread 里会每轮多一份，几轮就把上下文占满。
     """
     kwargs = getattr(message, "additional_kwargs", None) or {}
-    return kwargs.get("lc_source") == "pinned_skill"
+    return kwargs.get("lc_source") == PINNED_SOURCE
 
 
 def skills_to_pin(session: Session, question: str) -> list[str]:
@@ -77,6 +80,14 @@ class TurnOutcome:
     continues: int = 0
     # 续写用尽后仍以截断收尾：正文已附提示，上层无需再猜"为什么只做了一半"
     truncated: bool = False
+    # 撞上单轮步数上限：本轮没跑完。answer 是**宿主拼的**收尾说明，不是模型回答。
+    # 不复用 error 是因为语义不同——网关 401 是"失败"，长任务撞预算 是"未完成"，
+    # 混在一起会让前端整块红框、CLI 直接 return 连产物都不打印、失败率统计被污染
+    incomplete: bool = False
+    # 为什么半途停下（目前只有 recursion_limit），留给将来的时间/次数预算
+    incomplete_reason: str = ""
+    # 本轮新增的消息（已剔除技能正文注入）：落盘与"这轮发生了什么"都以它为准
+    messages: list[Any] = field(default_factory=list)
 
 
 _CHART_REF = re.compile(r"\[\[\s*(?:chart|artifact)\s*:\s*([^\]\n]+?)\s*\]\]", re.IGNORECASE)
@@ -84,12 +95,13 @@ _CHART_JSON_SUFFIX = re.compile(r"\.chart\.json$", re.IGNORECASE)
 _FILE_SUFFIX = re.compile(r"\.[A-Za-z0-9]+$")
 _ARGS_PREVIEW = 200
 # 数字溯源最多回看多少条工具输出：太少会把"复述旧结论"误判成编造，
-# 太多会让证据池膨胀到"随便编个数都能撞上"
-_MAX_EVIDENCE_MESSAGES = 24
+# 太多会让证据池膨胀到"随便编个数都能撞上"。
+# 上下文改由 thread 窗口提供后证据池变小了，这里放宽一点作为补偿。
+_MAX_EVIDENCE_MESSAGES = 32
 
 # 截断续写：思考型模型会把 max_tokens 花在思考链上，正文写完、工具调用"将出未出"时被截断，
 # 而不完整的工具调用会被网关整个丢弃 → 框架看到"没有工具要调"就收轮，任务停在半路。
-CONTINUE_SOURCE = "truncation_continue"
+# 提示正文里带上 lc_source，续写消息才能被认出来是"伪人类消息"（见 turns.py）。
 _CONTINUE_PROMPT = (
     "【截断续写】上一条回复在输出上限处被截断，末尾的工具调用丢失了。"
     "不要再复述分析、也不要重新论证已经查过的数据：直接从断点接着做——"
@@ -249,6 +261,39 @@ def _last_ai(messages: Iterable[Any] | None) -> Any | None:
     return None
 
 
+def take_new(messages: Iterable[Any] | None, known_ids: set[str]) -> list[Any]:
+    """从全量状态里挑出本轮新增的消息——**按 id 差集，不看下标**。
+
+    checkpointer 上线后 ``result["messages"]`` 是整个 thread 的全量状态，
+    原先的 ``messages[len(trimmed):]`` 会从错误的偏移开始切（尤其裁剪之后），
+    必须换成差集。没有 id 的消息不可能出现在已有集合里，按"新增"处理。
+    """
+    return [message for message in messages or [] if getattr(message, "id", None) not in known_ids]
+
+
+def new_message_id() -> str:
+    """自己造的消息必须显式给 id。
+
+    ``add_messages`` 会给无 id 的消息补一个新 uuid，同一段内容投喂两次就成了两条
+    （实测），所以续写提示、返工提示、本轮提问都带自造 id。
+    """
+    return f"local-{uuid4().hex}"
+
+
+def thread_messages(agent: Any, config: dict[str, Any]) -> list[Any]:
+    """读当前 thread 的窗口消息。没有 checkpointer 的 agent 返回空列表。"""
+    getter = getattr(agent, "get_state", None)
+    if getter is None:
+        return []
+    try:
+        snapshot = getter(config)
+    except ValueError:  # "No checkpointer set"：按"无历史"处理，别把这一轮也搞挂
+        return []
+    values = getattr(snapshot, "values", None) or {}
+    messages = values.get("messages") if isinstance(values, dict) else None
+    return list(messages or [])
+
+
 def truncated_response(message: Any | None, max_tokens: int) -> bool:
     """这条 AI 消息是不是"被输出上限截断"的收尾。
 
@@ -284,7 +329,8 @@ def continue_if_truncated(
     messages: list[Any],
     settings: Settings,
     config: dict[str, Any],
-) -> tuple[list[Any], int, bool]:
+    known_ids: set[str] | None = None,
+) -> tuple[list[Any], list[Any], int, bool]:
     """末条 AI 消息被截断时自动续写，把半截任务续完（兜底，不是主要机制）。
 
     截断的典型形态是"正文完整 + tool_calls 为空"：网关把不完整的工具调用整个丢弃，
@@ -296,14 +342,20 @@ def continue_if_truncated(
     续写若原地打转（正文与上次实质相同），下一次改「收尾」提示，
     至少给用户一个带缺口的结论，而不是又一份半截计划。
 
-    返回 ``(最新消息, 续写次数, 是否仍以截断收尾)``；续写失败时沿用已有结果，不抛错。
+    续写**只发提示本身**：上下文由 thread state 提供，重发全量既白烧 token，
+    没有 id 的消息还会被 ``add_messages`` 复制一份。
+
+    返回 ``(最新全量消息, 本次续写新增的消息, 续写次数, 是否仍以截断收尾)``；
+    续写失败时沿用已有结果，不抛错。
     """
+    known = set(known_ids or ())
     still = truncated_response(_last_ai(messages), settings.max_tokens)
     if not settings.continue_on_truncation or settings.max_continues <= 0:
-        return messages, 0, still
+        return messages, [], 0, still
 
     continues = 0
     stalled = False
+    extra: list[Any] = []
     previous = _last_answer(messages)
     while still and continues < settings.max_continues:
         continues += 1
@@ -317,13 +369,20 @@ def continue_if_truncated(
             continues,
             settings.max_continues,
         )
-        prompt = HumanMessage(content=prompt_text, additional_kwargs={"lc_source": CONTINUE_SOURCE})
+        prompt = HumanMessage(
+            content=prompt_text,
+            id=new_message_id(),
+            additional_kwargs={"lc_source": CONTINUE_SOURCE},
+        )
         try:
-            result = agent.invoke({"messages": [*messages, prompt]}, config=config)
+            result = agent.invoke({"messages": [prompt]}, config=config)
         except Exception as exc:  # noqa: BLE001 - 续写失败不该吞掉已有结果
             logger.warning("自动续写失败，沿用截断前的回答：%s", exc)
-            return messages, continues, True
+            return messages, extra, continues, True
         messages = list(result.get("messages") or messages)
+        fresh = take_new(messages, known)
+        known.update(message.id for message in fresh if getattr(message, "id", None))
+        extra.extend(fresh)
         still = truncated_response(_last_ai(messages), settings.max_tokens)
         if not still:
             break
@@ -337,7 +396,7 @@ def continue_if_truncated(
         else:
             stalled = False
         previous = current
-    return messages, continues, still
+    return messages, extra, continues, still
 
 
 def _revision_prompt(emits: dict[str, Any]) -> str:
@@ -351,22 +410,30 @@ def _revision_prompt(emits: dict[str, Any]) -> str:
 
 
 def _request_revision(
-    session: Session,
     agent: Any,
-    trimmed: list[Any],
-    new_messages: list[Any],
     emits: dict[str, Any],
     *,
+    config: dict[str, Any],
+    known_ids: set[str] | None = None,
     callbacks: Sequence[BaseCallbackHandler] | None = None,
-) -> tuple[list[Any], str] | None:
-    """要求模型按占位符格式重写一次。失败返回 None，调用方沿用首次回答。"""
+) -> tuple[list[Any], list[Any], str] | None:
+    """要求模型按占位符格式重写一次。失败返回 None，调用方沿用首次回答。
+
+    与续写同理：只发返工提示，上下文由 thread state 提供。
+    """
+    known = set(known_ids or ())
     try:
         result = agent.invoke(
-            {"messages": [*trimmed, *new_messages, HumanMessage(content=_revision_prompt(emits))]},
-            config={
-                "recursion_limit": session.settings.max_steps,
-                "callbacks": list(callbacks or []),
+            {
+                "messages": [
+                    HumanMessage(
+                        content=_revision_prompt(emits),
+                        id=new_message_id(),
+                        additional_kwargs={"lc_source": REVISION_SOURCE},
+                    )
+                ]
             },
+            config=config,
         )
     except Exception as exc:  # noqa: BLE001 - 返工失败不该吞掉已有结果
         logger.warning("格式返工失败，沿用首次回答：%s", exc)
@@ -375,7 +442,7 @@ def _request_revision(
     text = _last_answer(messages)
     if not text:
         return None
-    return messages, text
+    return list(messages), take_new(messages, known), text
 
 
 def _clip(text: str, limit: int) -> str:
@@ -430,6 +497,8 @@ def record_turn(
     number_check: dict[str, object] | None = None,
     emit_check: dict[str, object] | None = None,
     truncation: dict[str, object] | None = None,
+    artifacts: list[str] | None = None,
+    stop_reason: str | None = None,
 ) -> None:
     """把一轮问答写进轨迹——这是"生产轨迹 → 评估资产"的唯一入口。
 
@@ -470,6 +539,13 @@ def record_turn(
         payload["llm_calls"] = calls
     if truncation is not None:
         payload["truncation"] = truncation
+    if artifacts:
+        # 撞上限的半成品轮次尤其需要：产物留下了，得能从轨迹里查回来
+        payload["artifacts"] = artifacts[:20]
+    if stop_reason:
+        # 为什么停下（recursion_limit / …）。status=incomplete 时与 error 并存：
+        # error 是排障原文，stop_reason 是给统计用的枚举
+        payload["stop_reason"] = stop_reason
     session.tracer.event("turn", **payload)
 
 
@@ -485,10 +561,63 @@ def changed_artifacts(before: dict[Path, float], after: dict[Path, float]) -> li
     return sorted(path for path, mtime in after.items() if before.get(path) != mtime)
 
 
+# 撞上限的原因 → 给用户看的说明。措辞只陈述宿主事实，不做任何业务推断
+_STOP_REASONS = {
+    "recursion_limit": (
+        "模型在单轮步数上限（{limit} 步 ≈ {calls} 次工具调用）处停下，没来得及写结论"
+    ),
+}
+# 只列这么多个产物名，剩下用"等 N 个"带过——正文里堆 5 个长文件名没人看
+_PARTIAL_FILE_NAMES = 3
+_PARTIAL_EMITS = 5
+
+
+def partial_answer(
+    *,
+    reason: str,
+    limit: int,
+    executions: int,
+    artifacts: Sequence[Path],
+    emitted: dict[str, Any],
+) -> str:
+    """撞上限时由**宿主**拼的收尾说明。
+
+    三条硬约束：
+    1. 不是模型回答——全部句子由常量与计数拼成，不含任何业务结论；
+    2. 必须说清"已执行几次、产出几个文件"，否则用户以为什么都没做；
+    3. **不能说"回复继续"**：``durability="exit"`` 下撞线时 checkpoint 没写，
+       thread 里没有这一轮的上下文，回一句"继续"会从零重做。
+    """
+    headline = _STOP_REASONS.get(reason, "模型在本轮中途停下，没来得及写结论").format(
+        limit=limit, calls=max(1, limit // 2)
+    )
+    lines = [f"【本轮未完成】{headline}。", ""]
+
+    if executions or artifacts:
+        done = []
+        if executions:
+            done.append(f"{executions} 次执行")
+        if artifacts:
+            done.append(f"{len(artifacts)} 个文件")
+        lines.append(f"已完成 {'、'.join(done)}。")
+        if artifacts:
+            names = "、".join(path.name for path in artifacts[:_PARTIAL_FILE_NAMES])
+            more = f" 等 {len(artifacts)} 个" if len(artifacts) > _PARTIAL_FILE_NAMES else ""
+            lines.append(f"产物：{names}{more}")
+    else:
+        lines.append("这一轮还没产出任何执行结果。")
+
+    if emitted:
+        shown = "、".join(f"{key}={_display(value)}" for key, value in list(emitted.items())[:_PARTIAL_EMITS])
+        lines.append(f"代码登记的值：{shown}")
+
+    lines += ["", "本轮的分析过程没有被保存，建议把问题拆成更小的步骤重新提问。"]
+    return "\n".join(lines).strip()
+
+
 def execute_turn(
     session: Session,
     agent: Any,
-    history: list,
     question: str,
     *,
     callbacks: Sequence[BaseCallbackHandler] | None = None,
@@ -516,11 +645,39 @@ def execute_turn(
             elapsed_s=round(time.perf_counter() - queued_at, 2),
         )
 
-    note = session.attachment_note()
-    history.append(HumanMessage(content=(note + question) if note else question))
-    trimmed = trim_turns(history, session.settings.history_turns)
+    # 上下文由 thread state 提供：先只读一次，拿窗口内的消息（用于算"删谁"和"新增了什么"）
+    config: dict[str, Any] = {
+        "recursion_limit": session.settings.max_steps,
+        "callbacks": list(callbacks or []),
+        "configurable": {"thread_id": session.thread_id or session.session_id},
+    }
+    state_messages = thread_messages(agent, config)
+    known_ids = {message.id for message in state_messages if getattr(message, "id", None)}
 
-    payload: dict[str, Any] = {"messages": trimmed}
+    note = session.attachment_note()
+    human = HumanMessage(content=(note + question) if note else question, id=new_message_id())
+
+    # 窗口裁到最近 N 轮。**本轮问题还没进 state，所以保留轮数要减 1**，
+    # 否则实际上下文变成 N+1 轮（原实现是"先 append 再裁到 N 轮"，含本轮）。
+    prune_ids = thread_prune_ids(
+        state_messages,
+        max(1, session.settings.history_turns - 1),
+        is_boundary=is_real_turn_start,
+    )
+    # 技能正文只服务本轮：下一轮开头删掉，否则每轮一份、几百上千 token 常驻
+    prune_ids += [message.id for message in state_messages if _is_pinned_skill(message) and message.id]
+    # 上一轮失败/中断留下的提问（如果确实落进了 thread 才删；RemoveMessage 指向不存在的
+    # id 会抛 ValueError，所以必须先与当前 state 求交）
+    prune_ids += [item for item in session.pending_removal_ids if item in known_ids]
+    session.pending_removal_ids.clear()
+
+    # 老会话首次对话：把落盘的历史播种进 thread，只播种一次
+    seeded = session.seed_messages() if not state_messages else []
+    known_ids.update(message.id for message in seeded if getattr(message, "id", None))
+
+    payload: dict[str, Any] = {
+        "messages": [RemoveMessage(id=item) for item in dict.fromkeys(prune_ids)] + seeded + [human]
+    }
     pinned = skills_to_pin(session, question)
     if pinned:
         payload["pinned_skills"] = pinned
@@ -536,33 +693,93 @@ def execute_turn(
     def elapsed() -> float:
         return round(time.perf_counter() - started, 2)
 
-    config: dict[str, Any] = {
-        "recursion_limit": session.settings.max_steps,
-        "callbacks": list(callbacks or []),
-    }
     try:
-        result = agent.invoke(payload, config=config)
+        result = agent.invoke(payload, config=config, durability=session.settings.checkpoint_durability)
     except KeyboardInterrupt:
-        if history and history[-1].type == "human":
-            history.pop()  # 本轮没跑完，别把半截问题留在历史里
+        # 本轮没跑完，别把半截问题留在**上下文**里：记下 id，下一轮开头顺手删。
+        # 但提问本身要进回看（messages=[human]），否则这轮在左侧栏直接消失（turns=0）
+        session.pending_removal_ids.append(human.id)
         record_turn(session, turn_id, question, status="interrupted", duration_ms=turn_ms())
-        return TurnOutcome(error="已中断本轮", interrupted=True, elapsed_s=elapsed())
+        return TurnOutcome(
+            error="已中断本轮", interrupted=True, elapsed_s=elapsed(), messages=[human]
+        )
+    except GraphRecursionError as exc:
+        # 撞步数上限：不是死循环也不是故障，是任务本身太长（一次工具调用吃 2 个超级步）。
+        # **不能**在这里再 invoke 一次让模型收尾：durability="exit" 下撞线时 checkpoint
+        # 没写，thread 里没有这一轮的上下文，重跑等于从零再来一遍、还可能立刻再撞一次。
+        session.pending_removal_ids.append(human.id)
+        executions = int(session.runtime.stats["executions"]) - executions_before
+        artifacts = changed_artifacts(artifacts_before, snapshot_artifacts(session))
+        emitted = dict(getattr(session.runtime, "emits", {}) or {})
+        text = partial_answer(
+            reason="recursion_limit",
+            limit=session.settings.max_steps,
+            executions=executions,
+            artifacts=artifacts,
+            emitted=emitted,
+        )
+        logger.warning(
+            "本轮撞上步数上限 %d：%d 次执行、%d 个产物，已按「未完成」收尾",
+            session.settings.max_steps,
+            executions,
+            len(artifacts),
+        )
+        record_turn(
+            session,
+            turn_id,
+            question,
+            status="incomplete",
+            duration_ms=turn_ms(),
+            answer=text,
+            messages=[human],
+            executions=executions,
+            artifacts=[path.name for path in artifacts],
+            stop_reason="recursion_limit",
+            # error 留原文供排障；统计看 stop_reason，不看 status=="error"
+            error=f"{type(exc).__name__}: {str(exc)[:300]}",
+        )
+        return TurnOutcome(
+            answer=text,
+            executions=executions,
+            artifacts=artifacts,
+            elapsed_s=elapsed(),
+            incomplete=True,
+            incomplete_reason="recursion_limit",
+            hint=(
+                f"单轮步数上限 {session.settings.max_steps} 用尽：把问题拆小，"
+                "或调大 SANDBOX_AGENT_MAX_STEPS（一次工具调用约 2 步）"
+            ),
+            messages=[human],
+        )
     except Exception as exc:  # noqa: BLE001 - 单轮失败不应终止会话
-        if history and history[-1].type == "human":
-            history.pop()
+        session.pending_removal_ids.append(human.id)
         error = f"{type(exc).__name__}: {str(exc)[:300]}"
-        record_turn(session, turn_id, question, status="error", duration_ms=turn_ms(), error=error)
+        record_turn(
+            session,
+            turn_id,
+            question,
+            status="error",
+            duration_ms=turn_ms(),
+            error=error,
+            # 失败轮也要能复盘：补上执行次数（之前记成 0，直接误导）
+            executions=int(session.runtime.stats["executions"]) - executions_before,
+            messages=[human],
+        )
         return TurnOutcome(
             error=error,
             hint=explain_model_error(exc),
             elapsed_s=elapsed(),
+            messages=[human],
         )
 
     messages = list(result.get("messages", []))
+    new_messages = take_new(messages, known_ids)
     # 截断守卫要在取回答之前跑：续写出来的内容才是本轮最终答复
-    messages, continues, truncated = continue_if_truncated(agent, messages, session.settings, config)
-    new_messages = messages[len(trimmed) :]
-    history.extend(message for message in new_messages if not _is_pinned_skill(message))
+    after_turn_ids = known_ids | {message.id for message in new_messages if getattr(message, "id", None)}
+    messages, extra, continues, truncated = continue_if_truncated(
+        agent, messages, session.settings, config, after_turn_ids
+    )
+    new_messages += extra
 
     answer = _last_answer(messages)
 
@@ -588,12 +805,15 @@ def execute_turn(
     rewrites = 0
     if emitted and resolved.replaced == 0 and session.settings.emit_rewrite:
         revised = _request_revision(
-            session, agent, trimmed, new_messages, emitted, callbacks=callbacks
+            agent,
+            emitted,
+            config=config,
+            known_ids=after_turn_ids
+            | {message.id for message in new_messages if getattr(message, "id", None)},
+            callbacks=callbacks,
         )
         if revised is not None:
-            retry_messages, revised_text = revised
-            extra = retry_messages[len(trimmed) + len(new_messages) :]
-            history.extend(message for message in extra if not _is_pinned_skill(message))
+            _retry_messages, extra, revised_text = revised
             new_messages = [*new_messages, *extra]
             cleaned = revised_text
             resolved = resolve_refs(cleaned, emitted)
@@ -613,7 +833,8 @@ def execute_turn(
     # 耗时在探针之前定格：探针是观测成本，不该算进用户体验到的延迟
     duration_ms = turn_ms()
     number_check = (
-        probe_numbers(cleaned, history, explain_derived=session.settings.number_check_derived)
+        # 证据池取"模型实际看到的窗口"，不再取内存里的全量历史（来源变了，命中率会略降）
+        probe_numbers(cleaned, messages, explain_derived=session.settings.number_check_derived)
         if session.settings.number_check
         else None
     )
@@ -646,4 +867,6 @@ def execute_turn(
         rewrites=rewrites,
         continues=continues,
         truncated=truncated,
+        # 技能正文不落盘、不进回看：它是本轮的临时口径，不是对话内容
+        messages=[message for message in new_messages if not _is_pinned_skill(message)],
     )

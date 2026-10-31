@@ -115,3 +115,33 @@ def test_release_keeps_history_and_files(
         assert first is not None
     finally:
         session.close()
+
+
+def test_drop_upload_removes_container_copy_and_stops_replay(
+    settings: Settings,
+    lease_pool: LeasePool,
+    opened: list[FakeContainerSession],
+    tmp_path: Path,
+) -> None:
+    """移除文件既要删容器里的副本，也不能在重租后被重放回来。"""
+    session = Session.create(settings, pool=lease_pool)
+    try:
+        source = _write(tmp_path, "a.csv", "x\n1\n")
+        session.upload(source)
+        assert "a.csv" in session.uploads
+
+        assert session.drop_upload("a.csv") is True
+        assert "a.csv" not in session.uploads
+        assert any(cmd == "rm -f /sandbox/data/a.csv" for cmd in opened[-1].commands)
+
+        # 宿主 data/ 里的副本必须留着：同一份数据被别的会话共享
+        assert source.exists()
+
+        session.release()
+        session.ensure_runtime()
+        assert [dst for _src, dst in opened[-1].copied] == []
+
+        # 已经不在清单里，再删是 False 而不是抛错
+        assert session.drop_upload("a.csv") is False
+    finally:
+        session.close()

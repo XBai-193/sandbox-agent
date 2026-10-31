@@ -32,6 +32,7 @@ from ..logging_setup import setup_logging
 from ..runner import execute_turn
 from ..sandbox.pool import LeasePool, WaitInfo
 from ..sandbox.runtime import artifact_kind
+from .history import make_history_store
 from .manager import SessionCapacityError, SessionManager, WebSession
 
 logger = logging.getLogger(__name__)
@@ -217,12 +218,41 @@ def create_app(
     settings: Settings | None = None,
     agent_factory: Any | None = None,
     pool: LeasePool | None = None,
+    backend: Any | None = None,
 ) -> FastAPI:
-    """``agent_factory`` / ``pool`` 用于测试注入；生产走默认的 build_agent 与自建池。"""
+    """``agent_factory`` / ``pool`` / ``backend`` 用于测试注入；生产走默认实现。
+
+    ``backend`` 是 ``PgBackend``（连接池 + checkpointer）。启用 PostgreSQL 时在这里构造：
+    checkpointer 必须传给 ``SessionManager`` 才能让每个会话共用一份历史，
+    建表失败要当场抛（配置/权限问题不该拖到第一个请求才 500）。
+    """
     settings = settings or load_settings()
     settings.ensure_dirs()
+    if backend is None and settings.pg_enabled:
+        from .history.pg import build_pg_backend
+
+        backend = build_pg_backend(settings)
     lease_pool = pool if pool is not None else (LeasePool(settings) if settings.pool_enabled else None)
-    manager = SessionManager(settings, agent_factory=agent_factory, pool=lease_pool)
+    tracer_factory: Any | None = None
+    if backend is not None and settings.trace_backend in {"pg", "both"}:
+        from ..trace import FanoutTracer, Tracer
+        from .history.pg_trace import PgTracer
+
+        def tracer_factory(session_id: str) -> Any:
+            pg_sink = PgTracer(backend.pool, session_id)
+            if settings.trace_backend == "pg":
+                return pg_sink
+            # 迁移期双写：两边条数对得上再切 pg（trace_backend 是唯一允许 both 的字段）
+            return FanoutTracer(Tracer(settings.workspace_dir / session_id / "trace.jsonl", session_id), pg_sink)
+
+    manager = SessionManager(
+        settings,
+        agent_factory=agent_factory,
+        pool=lease_pool,
+        store_=make_history_store(settings, pool=getattr(backend, "pool", None)),
+        checkpointer=getattr(backend, "checkpointer", None),
+        tracer_factory=tracer_factory,
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> Iterator[None]:
@@ -230,7 +260,11 @@ def create_app(
         if lease_pool is not None:
             threading.Thread(target=lease_pool.start, name="pool-start", daemon=True).start()
         yield
+        # 顺序：先停在飞的轮次与会话（persist 要用池），再关池，最后关容器池。
+        # 反过来会让 finally 里的 persist 撞上 PoolClosed，而它的 except 会吞成一条 warning
         manager.close_all()
+        if backend is not None:
+            backend.close()
         if lease_pool is not None:
             lease_pool.close()
 
@@ -268,6 +302,9 @@ def create_app(
             web_session = manager.create()
         except SessionCapacityError as exc:
             raise HTTPException(429, str(exc)) from exc
+        return _session_info(web_session)
+
+    def _session_info(web_session: WebSession) -> dict[str, Any]:
         return {
             "id": web_session.id,
             "model": settings.model,
@@ -275,10 +312,51 @@ def create_app(
             "timeout_s": settings.cell_timeout_s,
             "queue_timeout_s": settings.pool_acquire_timeout_s,
         }
+    @app.get("/api/sessions")
+    def list_sessions() -> dict[str, Any]:
+        """左侧栏的会话列表：落盘的 + 正在内存里的，按最近活动倒序。"""
+        return {"sessions": manager.list_sessions()}
+
+    @app.post("/api/sessions/{session_id}/open")
+    def open_session(session_id: str) -> dict[str, Any]:
+        """打开历史会话：已在内存直接用，否则按 workspace 目录重建（含历史与文件）。"""
+        if settings.resolve_api_key() is None:
+            raise HTTPException(400, "未配置模型 API Key，请检查 .env")
+        try:
+            web_session = manager.open_existing(session_id)
+        except KeyError as exc:
+            raise HTTPException(404, "会话不存在或已被删除") from exc
+        except SessionCapacityError as exc:
+            raise HTTPException(429, str(exc)) from exc
+        return _session_info(web_session)
 
     @app.delete("/api/sessions/{session_id}")
-    def delete_session(session_id: str) -> dict[str, bool]:
-        return {"ok": manager.drop(session_id)}
+    def delete_session(session_id: str) -> dict[str, Any]:
+        """删除会话：先删存储与 thread，再删目录（产物与轨迹一起没）。"""
+        try:
+            web_session = manager.get(session_id)
+        except KeyError:
+            web_session = None
+        if web_session is not None and not web_session.lock.acquire(blocking=False):
+            raise HTTPException(409, "这一轮还没跑完，稍后再删")
+        if web_session is not None:
+            web_session.lock.release()
+        existed, files = manager.delete(session_id)
+        directory = settings.workspace_dir / session_id
+        if directory.exists():
+            # 先 DB 后文件：文件删不掉只会留垃圾，反过来会留下指向不存在目录的会话行
+            shutil.rmtree(directory, ignore_errors=True)
+        if not existed:
+            raise HTTPException(404, "会话不存在")
+        return {"ok": True, "files": [{"name": name, "sha256": digest} for name, digest in files]}
+
+    @app.get("/api/sessions/{session_id}/transcript")
+    def get_transcript(session_id: str) -> dict[str, Any]:
+        """把历史渲染成"问答 + 工具步骤"，用于切换会话时回看。"""
+        record = manager.transcript(session_id)
+        if record is None:
+            raise HTTPException(404, "会话不存在")
+        return {"id": record.id, "title": record.title, "messages": record.messages}
 
     @app.get("/api/sessions/{session_id}/files")
     def list_files(session_id: str) -> dict[str, Any]:
@@ -313,12 +391,30 @@ def create_app(
                     writer.write(chunk)
             with web_session.lock:
                 staged = web_session.session.upload(target)
+                manager.persist(web_session)  # 文件清单要进 state.json，重启后还能恢复
         except UploadRejected as exc:
             raise HTTPException(400, str(exc)) from exc
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
         return {"name": staged.name, "size": staged.size_bytes, "size_human": staged.size_human}
+
+    @app.delete("/api/sessions/{session_id}/files/{name}")
+    def delete_file(session_id: str, name: str) -> dict[str, bool]:
+        """把文件从会话里移除（不删宿主 data/ 里的副本，见 ADR-021）。"""
+        web_session = resolve(session_id)
+        # 与提问同一把锁：正在跑的一轮里删文件会让模型读到半新半旧的数据集
+        if not web_session.lock.acquire(blocking=False):
+            raise HTTPException(409, "上一条还在处理中，请稍候")
+        try:
+            removed = web_session.session.drop_upload(name)
+            if removed:
+                manager.persist(web_session)
+        finally:
+            web_session.lock.release()
+        if not removed:
+            raise HTTPException(404, "文件不存在（可能已被移除）")
+        return {"ok": True}
 
     @app.get("/api/sessions/{session_id}/artifacts/{name:path}")
     def get_artifact(session_id: str, name: str) -> FileResponse:
@@ -379,6 +475,7 @@ def create_app(
             logger.info("会话 %s 收到提问：%s", session_id, preview)
             # 边算边推：图一落盘就能看见，不必等整轮结束
             runtime.on_artifact = lambda item: emit_artifact(item.name, item.size_bytes)
+            fresh: list = []  # 本轮新增消息：落盘要用，异常分支也要能拿到
 
             def on_wait(info: WaitInfo) -> None:
                 # 池满排队：让前端知道"在等，不是卡死"
@@ -397,15 +494,35 @@ def create_app(
                 outcome = execute_turn(
                     web_session.session,
                     web_session.agent,
-                    web_session.history,
                     payload.content,
                     callbacks=[ToolStream(emit), TokenStream(emit)],
                     on_wait=on_wait,
                 )
+                fresh = outcome.messages
                 artifacts_root = web_session.session.directory / "artifacts"
                 for path in outcome.artifacts:
                     emit_artifact(path.relative_to(artifacts_root).as_posix(), path.stat().st_size)
-                if outcome.error:
+                if outcome.incomplete:
+                    # 撞步数上限：产物已经推给前端了，这里只补一条"没跑完"的说明。
+                    # 与 error 分开是刻意的——网关 401 是失败，长任务撞预算只是未完成
+                    logger.warning(
+                        "本轮未完成（%s）· %d 次执行 · %d 个产物 · %.1fs",
+                        outcome.incomplete_reason,
+                        outcome.executions,
+                        len(outcome.artifacts),
+                        outcome.elapsed_s,
+                    )
+                    emit(
+                        "partial",
+                        {
+                            "content": outcome.answer,
+                            "reason": outcome.incomplete_reason,
+                            "executions": outcome.executions,
+                            "files": len(outcome.artifacts),
+                            "hint": outcome.hint or "",
+                        },
+                    )
+                elif outcome.error:
                     logger.error("本轮失败：%s", outcome.error)
                     emit("error", {"message": outcome.error, "hint": outcome.hint or ""})
                 else:
@@ -424,6 +541,8 @@ def create_app(
             finally:
                 runtime.on_artifact = None
                 web_session.touch()
+                # 历史落盘：重启后这一轮还能被回看，也能接着追问
+                manager.persist(web_session, new_messages=fresh)
                 events.put(None)
                 web_session.lock.release()
 

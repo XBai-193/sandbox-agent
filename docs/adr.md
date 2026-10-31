@@ -353,7 +353,7 @@ matplotlib 保留给箱线图、热力图、多子图、3D 等 ECharts 表达力
 
 - **整体换 `create_deep_agent`**：会引入 FilesystemMiddleware（按 backend 直接读写宿主文件，  
   官方示例就是 `root_dir="/"`）、SubAgent、Summarization，并把 `recursion_limit` 拉到 9999，  
-  与本项目"代码只在容器里跑"的安全模型和 `max_steps=40` 的预算控制直接冲突。
+  与本项目"代码只在容器里跑"的安全模型和 `max_steps`（单轮超级步预算，默认 100）直接冲突。
 - **把口径硬编码进 `prompts.py`**：每个会话都要背这段 token，改一次要发版，且无法复用。
 - **零依赖自建 skill 加载器**：约 170 行可控，但会得到一份不兼容 Agent Skills 规范的私有格式；  
   仅作为 deepagents 出问题时的降级预案（把 `SkillsMiddleware` vendor 进 `src/sandbox_agent/vendor/`）。
@@ -698,3 +698,116 @@ emit("total", total)        # 宿主收到 @@EMIT@@ total<TAB>2815766
   和一套新的工具调用流式实现，风险远大于 30 行子类（见 ADR-019 追加的对比）。
 - 用 `ChatTongyi`（DashScope 原生协议）：不认内网 vLLM 的 OpenAI 兼容端点。
 - 把思考写进正文或轨迹：污染交付内容与评估数据。
+
+---
+
+## ADR-021 移除已上传文件只解除登记，不删宿主副本
+
+**背景**：文件清单搬进输入框后，chip 上有了「×」。用户的心智是"这个文件不再参与本次会话"，
+但 `data/` 是**跨会话共享的去重存储**：`ingest.stage_file` 按「文件名 + 内容哈希」复用同一份
+文件，别的标签页、CLI 甚至另一个用户可能正引用它。
+
+**决策**：
+
+- `DELETE /api/sessions/{id}/files/{name}` → `Session.drop_upload()`：从 `session.uploads`
+  里摘掉、并在容器里 `rm -f /sandbox/data/<name>`；**宿主 `data/` 的副本保留**。
+- 容器不可用时不算失败（只记 warning）：下次重租按 `uploads` 重放，文件本来就不会再出现。
+- 与提问共用同一把会话锁（非阻塞，占用中直接 409），避免一轮执行中途数据集被抽走。
+- `attachment_note()` 由 `uploads` 派生，所以下一轮的提示词里自然不再列出该文件。
+
+**代价**：磁盘不会即时回收，长期使用需要手工清理 `data/`；模型历史里仍可能留着上一轮对该
+文件的描述（只影响"下一轮起可见的清单"，不回写历史）。
+
+**否决**：
+
+- 连宿主文件一起删：会静默破坏引用同一份数据的其他会话/CLI，而且 `stage_file` 的同名同哈希
+  复用让"谁的文件"根本无从判定。
+- 只在前端隐藏、不通知后端：模型下一轮仍会读到文件，出现"界面没有、它却算得出来"的错位。
+
+---
+
+## ADR-022 会话历史落盘成 state.json，左侧栏按目录列出
+
+**背景**：界面只有"一个当前会话"，`新建会话` 会顺手删掉旧的，刷新页面又是新的一个。
+用户看到的结果是"左边的会话全都不见了"——因为**从来没存过**。会话目录里只有 `trace.jsonl`，
+历史（发给模型的消息列表）只活在进程内存里，重启即失。
+
+**决策**：
+
+- `workspace/<session_id>/state.json` 存一份快照：`title / turns / turn_seq / files / messages`
+  （`messages` 用 langchain 的 `messages_to_dict`，就是发给模型的那份历史）。
+  每轮结束、每次上传/移除文件时整份覆写（临时文件 + 原子改名）。
+- 列表走 `GET /api/sessions`：扫 `workspace/*/` 里 ID 形状的目录，`turns > 0` 才进列表
+  （前端会把"当前这条还没提问的空会话"自己补上，避免每点一次新建就多一条空记录）。
+- 打开走 `POST /api/sessions/{id}/open`：内存里有就直接用；没有就按目录重建 Session
+  （轮次接着旧编号、上传清单按 `state.json` 还原），历史从 `state.json` 读回，**能接着追问**。
+- 回看走 `GET /api/sessions/{id}/transcript`：把历史折叠成"问 → 答 + 工具步骤"，
+  剥掉 `【可用数据文件】` 这类内部注记；产物按正文里的 `[[chart:名字]]` 挂回对应消息。
+- 老会话（只有 trace）在首次被列出时**迁移**：按 `turn` 事件还原问答、按 `file_staged` 还原文件清单，
+  写出 `state.json`。迁移出的历史没有工具消息，但"聊过什么"保住了，模型能接着答。
+- 关闭标签页不再发 DELETE（只断 SSE），容器租约交给池的空闲回收；`DELETE /api/sessions/{id}`
+  才是真删——先归还容器再 `rmtree` 目录，前端用行内二次确认（不用 `window.confirm`）。
+
+**代价**：`state.json` 会随对话增长，超过 4 MB 时按轮裁剪（60/30/15/5 逐级试），
+被裁掉的轮次不再进模型上下文与回看视图；标题单独存，不受裁剪影响。
+列表接口会顺带完成老会话的迁移写盘（GET 里发生写操作，一次性）。
+
+**否决**：
+
+- 把历史写进 `trace.jsonl` 复用：trace 是评估资产，字段口径固定且**按轮裁剪正文**
+  （`trace_text_chars`），拿来当模型上下文会丢字。
+- 用 SQLite 存会话元数据：目前只有"列目录 + 读一个小 JSON"两个操作，多一个库就多一份迁移与
+  并发问题；真需要检索再换（`store.py` 是唯一入口，换实现不碰上层）。
+- 依赖前端 localStorage 记列表：换浏览器/清缓存就丢，和后端目录对不上。
+
+
+---
+
+## ADR-023 上下文交给 checkpointer，全量历史另存 PostgreSQL
+
+**背景**：会话历史原先躺在内存（`WebSession.history`）里，每轮结束整份覆写
+`state.json`，每轮开头发给模型的是"手工 trim 到最近 8 轮"的那份列表。两个后果：
+
+- 进程重启后只能从头**重建**上下文，且没有任何"轮内崩溃可恢复"的能力；
+- 存在两套口径（磁盘全量、模型窗口），全靠 `runner` 里一句
+  `new_messages = messages[len(trimmed):]` 维系，任何一处裁剪顺序变化都会静默错位。
+
+**决策**：
+
+1. **模型上下文由 `checkpointer` 持有**。Web 端用 `PostgresSaver`、CLI 与单测用
+   `InMemorySaver`，`create_agent(checkpointer=...)` 一个参数切过去（已确认 1.4.6 支持）。
+   每轮只发**增量**（本轮提问 / 续写提示 / 返工提示），上下文由 thread state 提供。
+2. **全量历史另存 `session_messages`**。回看要全量、模型要窗口，两者生命周期不同：
+   合并会让回看变短或上下文变长（几十轮工具输出直接爆 token），所以分账。
+3. **裁剪发生在下一轮开头**，用 `RemoveMessage` 按 id 删，不用 `update_state`。
+4. **`durability="exit"`**：一轮只写一次 checkpoint，语义与旧的"轮末落盘"一致，
+   checkpoint 表不会按 super-step 爆炸。
+5. **老会话懒播种**：thread 为空时把最近 N 轮塞进第一次 invoke 的 input。
+6. **必须同步版 `PostgresSaver`**：一轮跑在 `threading.Thread` 里，Async 版拿不到 event loop。
+7. `trace_backend` 是唯一允许 `both`（双写）的开关，只用于迁移期对账。
+
+**三条源码级实测**（决定了实现细节，别凭直觉写）：
+
+| 实测 | 结果 | 影响 |
+|---|---|---|
+| `RemoveMessage(id=不存在)` | **抛 `ValueError`**，不是静默忽略 | 待删 id 必须先与当前 state 求交，否则第二轮必崩 |
+| 无 id 消息追加两次 | `add_messages` 各自补 uuid → **静默复制两份** | 自造消息必须显式给 `id` |
+| `update_state(as_node=None)` | 多节点图上抛 `InvalidUpdateError` | 老会话不能批量灌 thread，只能懒播种 |
+
+**代价**：
+
+- 每轮多一次 `get_state`（窗口 8 轮时 1~3 ms）；
+- `history_turns` 的语义从"裁剪后发送"变成"裁剪 thread"：保留轮数要 `-1`
+  （本轮提问还没进 state），写错就静默多给一轮上下文；
+- 删会话要额外 `delete_thread()`——checkpointer 的 4 张表没有外键，级联管不到；
+- 技能正文（`pinned_skill`）在 thread 里本轮可见、下一轮开头删掉，否则每轮一份常驻；
+- CI 没有 PostgreSQL：新逻辑拆成"纯函数 + `InMemorySaver` 端到端（CI 跑）"与
+  "真库 SQL（`-m pg`）"两层，后者不设 `SANDBOX_AGENT_TEST_PG_DSN` 时自动 skip。
+
+**否决**：
+
+- 继续手工拼 messages、只把 `state.json` 换成 PG：拿不到轮内恢复，也没解决下标切片；
+- 全量进 thread、放弃 `history_turns`：token 成本线性失控，这正是窗口存在的原因；
+- 双 thread（归档 + 上下文）：双写 + 双裁剪 + 双删除，分叉风险大于收益；
+- 用 `langchain-postgres` 的 `PostgresChatMessageHistory` 自己拼历史：退回手工路径，
+  等于放弃 checkpointer 的全部好处。

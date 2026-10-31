@@ -16,30 +16,18 @@ from langchain_core.messages import AIMessage, ToolMessage
 
 from sandbox_agent.config import Settings
 from sandbox_agent.runner import execute_turn
-from sandbox_agent.trace import Tracer
 from sandbox_agent.verify import check_answer, extract_numbers
+from tests.fakes import ThreadedFakeAgent
 
 
-class _Agent:
-    def __init__(self, messages: list) -> None:
-        self.messages = messages
-
-    def invoke(self, payload: dict, config: dict | None = None) -> dict:
-        return {"messages": list(payload["messages"]) + self.messages}
+class _Agent(ThreadedFakeAgent):
+    """只返回预置消息的假体；thread 语义由 ThreadedFakeAgent 提供。"""
 
 
 def _session(settings: Settings, directory: Path) -> SimpleNamespace:
-    return SimpleNamespace(
-        settings=settings,
-        directory=directory,
-        tracer=Tracer(directory / "trace.jsonl", "sid"),
-        runtime=SimpleNamespace(stats={"executions": 0}),
-        uploads={},
-        pinned_skills=set(),
-        turn_seq=0,
-        ensure_runtime=lambda **_: True,
-        attachment_note=lambda: "",
-    )
+    from tests.fakes import fake_session
+
+    return fake_session(settings, directory)
 
 
 def _turn_record(directory: Path) -> dict:
@@ -250,7 +238,7 @@ def _probe_agent(answer: str) -> _Agent:
 
 def test_turn_event_carries_number_check(settings: Settings, tmp_path: Path) -> None:
     session = _session(settings, tmp_path)
-    outcome = execute_turn(session, _probe_agent("华东 99.24，华南 88.5，另有 12.3 无法溯源。"), [], "对比一下")
+    outcome = execute_turn(session, _probe_agent("华东 99.24，华南 88.5，另有 12.3 无法溯源。"), "对比一下")
 
     record = _turn_record(tmp_path)["number_check"]
     assert record["total"] == 3
@@ -273,7 +261,7 @@ def test_probe_failure_never_breaks_the_turn(
 
     monkeypatch.setattr("sandbox_agent.runner.check_answer", boom)
     session = _session(settings, tmp_path)
-    outcome = execute_turn(session, _probe_agent("华东 99.24。"), [], "跑一下")
+    outcome = execute_turn(session, _probe_agent("华东 99.24。"), "跑一下")
 
     assert outcome.error is None
     assert outcome.answer == "华东 99.24。"
@@ -283,5 +271,5 @@ def test_probe_failure_never_breaks_the_turn(
 
 def test_probe_can_be_disabled(settings: Settings, tmp_path: Path) -> None:
     session = _session(settings.model_copy(update={"number_check": False}), tmp_path)
-    execute_turn(session, _probe_agent("华东 99.24。"), [], "跑一下")
+    execute_turn(session, _probe_agent("华东 99.24。"), "跑一下")
     assert "number_check" not in _turn_record(tmp_path)

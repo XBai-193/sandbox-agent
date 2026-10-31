@@ -24,35 +24,11 @@ from sandbox_agent.runner import (
 from sandbox_agent.sandbox.runtime import ExecResult, SandboxRuntime
 from sandbox_agent.trace import Tracer
 
-
-class _Agent:
-    """假智能体：返回预置消息，或按需抛错。"""
-
-    def __init__(self, messages: list | None = None, error: Exception | None = None) -> None:
-        self.messages = messages or []
-        self.error = error
-        self.payloads: list[dict] = []
-
-    def invoke(self, payload: dict, config: dict | None = None) -> dict:
-        self.payloads.append(payload)
-        if self.error is not None:
-            raise self.error
-        return {"messages": list(payload["messages"]) + self.messages}
+from .fakes import ThreadedFakeAgent, fake_session
 
 
 def _session(settings: Settings, directory: Path) -> SimpleNamespace:
-    """只保留 execute_turn 用到的接口：不碰容器，也不依赖 Session.create。"""
-    return SimpleNamespace(
-        settings=settings,
-        directory=directory,
-        tracer=Tracer(directory / "trace.jsonl", "sid"),
-        runtime=SimpleNamespace(stats={"executions": 0}),
-        uploads={},
-        pinned_skills=set(),
-        turn_seq=0,
-        ensure_runtime=lambda **_: True,
-        attachment_note=lambda: "",
-    )
+    return fake_session(settings, directory)
 
 
 def _records(directory: Path) -> list[dict]:
@@ -171,7 +147,7 @@ def test_estimate_cost_uses_per_million_prices() -> None:
 
 def test_execute_turn_records_replayable_turn_event(settings: Settings, tmp_path: Path) -> None:
     session = _session(settings, tmp_path)
-    agent = _Agent(
+    agent = ThreadedFakeAgent(
         [
             AIMessage(
                 content="",
@@ -185,7 +161,7 @@ def test_execute_turn_records_replayable_turn_event(settings: Settings, tmp_path
         ]
     )
 
-    outcome = execute_turn(session, agent, [], "算一下 42")
+    outcome = execute_turn(session, agent, "算一下 42")
 
     turn = next(record for record in _records(tmp_path) if record["event"] == "turn")
     assert outcome.answer == "结果是 42。"
@@ -200,7 +176,7 @@ def test_execute_turn_records_replayable_turn_event(settings: Settings, tmp_path
     assert turn["tokens"]["total_tokens"] == 188
     assert turn["duration_ms"] >= 0
     # 会话里第二轮必须自己递增，否则 exec 与 turn 无法对齐
-    execute_turn(session, agent, [], "再算一次")
+    execute_turn(session, agent, "再算一次")
     turns = [record for record in _records(tmp_path) if record["event"] == "turn"]
     assert [item["turn_id"] for item in turns] == [1, 2]
 
@@ -209,7 +185,7 @@ def test_execute_turn_records_cost_when_prices_configured(settings: Settings, tm
     """配了单价就把本轮 token 换算成美元写进轨迹——成本可归因到轮次。"""
     priced = settings.model_copy(update={"price_input_per_mtok": 1.0, "price_output_per_mtok": 2.0})
     session = _session(priced, tmp_path)
-    agent = _Agent(
+    agent = ThreadedFakeAgent(
         [
             AIMessage(
                 content="好",
@@ -218,7 +194,7 @@ def test_execute_turn_records_cost_when_prices_configured(settings: Settings, tm
         ]
     )
 
-    execute_turn(session, agent, [], "随便问问")
+    execute_turn(session, agent, "随便问问")
 
     turn = next(record for record in _records(tmp_path) if record["event"] == "turn")
     assert turn["cost_usd"] == 0.000216  # 160/1e6*1 + 28/1e6*2
@@ -227,7 +203,7 @@ def test_execute_turn_records_cost_when_prices_configured(settings: Settings, tm
 def test_execute_turn_records_failure_branch(settings: Settings, tmp_path: Path) -> None:
     """失败轮次也要留痕，否则"轨迹完整率"永远到不了 100%。"""
     session = _session(settings, tmp_path)
-    outcome = execute_turn(session, _Agent(error=RuntimeError("model exploded")), [], "会失败的问题")
+    outcome = execute_turn(session, ThreadedFakeAgent(error=RuntimeError("model exploded")), "会失败的问题")
 
     assert outcome.error and "model exploded" in outcome.error
     turn = next(record for record in _records(tmp_path) if record["event"] == "turn")
@@ -242,9 +218,9 @@ def test_execute_turn_prunes_missing_chart_refs(settings: Settings, tmp_path: Pa
     (artifacts / "region.chart.json").write_text("{}", encoding="utf-8")
 
     session = _session(settings, tmp_path)
-    agent = _Agent([AIMessage(content="结论：\n[[chart:region.chart.json]]\n[[chart:ghost.png]]")])
+    agent = ThreadedFakeAgent([AIMessage(content="结论：\n[[chart:region.chart.json]]\n[[chart:ghost.png]]")])
 
-    outcome = execute_turn(session, agent, [], "画个图")
+    outcome = execute_turn(session, agent, "画个图")
 
     assert "[[chart:region.chart.json]]" in outcome.answer
     assert "ghost" not in outcome.answer
@@ -256,7 +232,7 @@ def test_execute_turn_prunes_missing_chart_refs(settings: Settings, tmp_path: Pa
 def test_execute_turn_keeps_answer_when_all_refs_are_missing(settings: Settings, tmp_path: Path) -> None:
     """全是失效引用时宁可把原文交给前端（会显示缺失），也不要发一条空回答。"""
     session = _session(settings, tmp_path)
-    outcome = execute_turn(session, _Agent([AIMessage(content="[[chart:ghost.png]]")]), [], "画个图")
+    outcome = execute_turn(session, ThreadedFakeAgent([AIMessage(content="[[chart:ghost.png]]")]), "画个图")
     assert outcome.answer == "[[chart:ghost.png]]"
     assert outcome.dropped_refs == ["ghost.png"]
 
@@ -306,3 +282,89 @@ def test_exec_event_can_omit_payload(settings: Settings, tmp_path: Path) -> None
     assert "code" not in record and "stdout_tail" not in record
     # 关掉之后仍要保留可审计的骨架
     assert record["code_sha"] and record["code_chars"] > 0
+
+
+# ------------------------------------------------------------------ 失败轮可见
+
+
+def test_failed_turn_still_reports_its_question(settings: Settings, tmp_path: Path) -> None:
+    """失败轮也要把提问交给持久层，否则 turns=0，左侧栏直接看不到这个会话。"""
+    session = _session(settings, tmp_path)
+    outcome = execute_turn(session, ThreadedFakeAgent(error=RuntimeError("boom")), "会失败的问题")
+
+    assert outcome.error is not None
+    # 上下文里不留半截问题（下一轮会被 RemoveMessage 删掉），但回看要能看到
+    assert len(outcome.messages) == 1
+    assert outcome.messages[0].type == "human"
+    assert outcome.messages[0].content == "会失败的问题"
+
+    turn = next(record for record in _records(tmp_path) if record["event"] == "turn")
+    assert turn["status"] == "error"
+    assert turn["executions"] == 0  # 一次都没执行到
+
+
+def test_failed_turn_records_executions_done_before_failure(settings: Settings, tmp_path: Path) -> None:
+    """失败前跑过的次数不能记成 0：那会让"跑到一半挂了"看起来像"根本没开始"。"""
+    session = _session(settings, tmp_path)
+    agent = ThreadedFakeAgent(
+        error=RuntimeError("gateway 502"),
+        # 让它先把计数器推到 7 再失败，模拟"跑了 7 次才挂"
+        before_invoke=lambda _call: session.runtime.stats.__setitem__("executions", 7),
+    )
+    outcome = execute_turn(session, agent, "跑一半挂了")
+
+    assert outcome.error is not None
+    turn = next(record for record in _records(tmp_path) if record["event"] == "turn")
+    assert turn["executions"] == 7
+
+
+# ------------------------------------------------------------------ 步数上限软着陆
+
+
+def _recursion_error() -> Exception:
+    from langgraph.errors import GraphRecursionError
+
+    return GraphRecursionError(
+        "Recursion limit of 100 reached without hitting a stop condition. "
+        "You can increase the limit by setting the `recursion_limit` config key."
+    )
+
+
+def test_recursion_limit_lands_softly(settings: Settings, tmp_path: Path) -> None:
+    """撞步数上限不是"失败"：产物已经产出了，必须交给用户，而不是整轮丢掉。"""
+    from types import SimpleNamespace
+
+    session = fake_session(
+        settings, tmp_path, runtime=SimpleNamespace(stats={"executions": 0}, emits={"total": 42})
+    )
+
+    def produce(_call: int) -> None:
+        # 模拟"跑了 15 次、出了 1 张图、登记了 1 个值之后才撞上限"
+        session.runtime.stats["executions"] = 15
+        session.runtime.emits["total"] = 42
+        artifacts = tmp_path / "artifacts"
+        artifacts.mkdir(exist_ok=True)
+        (artifacts / "chart_01.chart.json").write_text("{}", encoding="utf-8")
+
+    agent = ThreadedFakeAgent(error=_recursion_error(), before_invoke=produce)
+    outcome = execute_turn(session, agent, "合并 5 个文件并出 5 张图")
+
+    assert outcome.incomplete is True
+    assert outcome.incomplete_reason == "recursion_limit"
+    assert outcome.error is None  # 不是失败：前端不该整块红框
+    assert outcome.executions == 15
+    assert len(outcome.artifacts) == 1
+    assert [message.type for message in outcome.messages] == ["human"]  # 侧栏可见
+
+    assert "【本轮未完成】" in outcome.answer
+    assert "15 次执行" in outcome.answer
+    assert "chart_01.chart.json" in outcome.answer
+    assert "total=42" in outcome.answer
+    assert "继续" not in outcome.answer  # 不能诱导用户"继续"——上下文根本没保存
+
+    turn = next(record for record in _records(tmp_path) if record["event"] == "turn")
+    assert turn["status"] == "incomplete"
+    assert turn["executions"] == 15
+    assert turn["stop_reason"] == "recursion_limit"
+    assert turn["artifacts"] == ["chart_01.chart.json"]
+    assert "Recursion limit" in turn["error"]  # 原文留着排障

@@ -328,6 +328,59 @@ bash scripts/sandbox_shell.sh                                          # macOS /
 | 未预置镜像依赖                                                                  | 自建镜像 + 预创建 `.sandbox-venv`         | 断网环境下 `pip install ipython` 必然失败   |
 | `cap_drop: ALL` + `cap_add: DAC_OVERRIDE`                                | 相同                                 | 上游已验证的组合                           |
 
+### 5.5 会话历史库：PostgreSQL（可选，ADR-023）
+
+默认仍是文件后端（`workspace/<id>/state.json` + `trace.jsonl`），CI 与无库环境都走它。
+要换 PostgreSQL：
+
+```bash
+docker compose -f docker/compose.yaml --profile db up -d --wait
+# 宿主机 5432 常被本机原生 PostgreSQL 占用，容器固定映射到 5433
+echo 'SANDBOX_AGENT_PG_ENABLED=1' >> .env
+echo 'SANDBOX_AGENT_PG_DSN=postgresql://sandbox:sandbox@127.0.0.1:5433/sandbox_agent' >> .env
+sandbox-agent-web --port 8000      # 启动时自动建表（pg_setup_on_start）
+```
+
+| 存哪 | 存什么 | 谁写 |
+| --- | --- | --- |
+| `checkpoints` / `checkpoint_*` | 模型上下文（thread state） | `PostgresSaver.setup()` 建表，LangGraph 读 |
+| `sessions` | 会话元信息（标题、轮次） | `manager.persist()` |
+| `session_messages` | **全量**消息（回看用，不参与上下文） | 同上 |
+| `uploads` | 上传登记（name/size/sha256） | 同上 |
+| `trace_events` | 轨迹事件（`trace_backend=pg\|both` 时） | `PgTracer` |
+
+要点：
+
+- **上下文与全量历史分账**：模型只看到最近 `HISTORY_TURNS` 轮（thread 里被 `RemoveMessage` 裁掉），
+  回看永远读全量。合并任何一侧都会出问题（回看变短 / token 爆掉）。
+- **老会话首次提问才播种**：`workspace/` 的历史在第一次对话时灌进 thread，不做批量迁移。
+- **删会话**会同时清 `sessions`（级联子表）与 checkpointer 的 thread；产物目录随后删。
+- 一次性回填：
+
+  ```bash
+  python -m sandbox_agent.server.history.backfill --workspace workspace --dry-run
+  python -m sandbox_agent.server.history.backfill --workspace workspace --apply
+  ```
+
+  `--dry-run` 只打印条数；`--apply` 幂等（已存在的会话跳过）；`--force` 先删后导。
+  **不删 `state.json`**，留一版回滚介质。老会话的 `sha256` 只有 16 位前缀，
+  判重/回收一律用 `left(sha256, 16)`。
+
+- 跑 `-m pg` 用例时**库名必须含 `test`**（fixture 会 `DELETE FROM sessions`）：
+
+  ```bash
+  docker exec docker-db-1 psql -U sandbox -d postgres -c "CREATE DATABASE sandbox_agent_test;"
+  SANDBOX_AGENT_TEST_PG_DSN=postgresql://sandbox:sandbox@127.0.0.1:5433/sandbox_agent_test \
+    uv run pytest -q -m pg
+  ```
+
+- 日常维护脚本（默认都是干跑，加 `--delete` 才动手）：
+
+  ```bash
+  python scripts/gc_data.py --days 7            # data/ 里 7 天无人引用的副本
+  python scripts/prune_orphan_checkpoints.py    # sessions 里已没有的 checkpoint thread
+  ```
+
 ---
 
 ## 6. 安全模型：四层防线
@@ -588,13 +641,14 @@ uv run sandbox-agent-web --cleanup
 | 功能    | 实现                                                                                  |
 | ----- | ----------------------------------------------------------------------------------- |
 | 会话    | `POST /api/sessions` 只登记（不建容器）；首次提问/上传时向池租容器。池满排队 60s，超时给明确错误                       |
-| 上传    | multipart 流式落盘 + 50 MB 上限 + 扩展名白名单，再拷进 `/sandbox/data` 并校验字节数                       |
+| 会话列表  | 每次提问后把标题、轮次、文件清单与历史写进 `workspace/<id>/state.json`；左侧栏按时间倒序列出，打开页面默认回到最近一次（ADR-022） |
+| 上传    | 入口在输入框内（回形针 / 拖拽）：multipart 流式落盘 + 50 MB 上限 + 扩展名白名单，再拷进 `/sandbox/data` 并校验字节数；文件以 chip 展示，可单个移除 |
 | 多轮对话  | `POST /messages` 返回 SSE：`token`/`reasoning` 逐字流 → `tool_start` → `tool_end` → `artifact` → `message` → `done` |
 | 思考过程  | 网关的 `delta.reasoning`（非标准字段）由模型子类提到 `additional_kwargs`，SSE 单发 `reasoning` 事件；前端按到达位置分段，思考块跟着对应执行步骤走，每块默认收起（ADR-020） |
 | 执行轨迹  | 工具调用实时推给前端；`run_python` 连同**将要执行的代码**一起下发，等宽字体 + 轻量语法高亮，超过 12 行可展开                  |
 | 流式输出  | `streaming=True`：答案逐 token 追加；工具参数以"生成代码"块边生成边显示（实测首个代码片段比首个答案 token 早 2.7s）        |
 | 产物    | `GET /artifacts/{name}` 直接服务本机文件，前端内联预览图片 + 下载                                      |
-| 关闭标签页 | `keepalive` DELETE 回收容器，避免容器泄漏                                                      |
+| 关闭标签页 | 只断开 SSE：会话与历史留在磁盘上，容器租约交给池的空闲回收                                          |
 
 接口一览：
 
@@ -602,9 +656,13 @@ uv run sandbox-agent-web --cleanup
 | ------ | ------------------------------------- | --------------- |
 | GET    | `/api/health`                         | 模型、密钥、会话数       |
 | POST   | `/api/sessions`                       | 新建会话（启动容器，约 2s） |
-| DELETE | `/api/sessions/{id}`                  | 关闭会话并销毁容器       |
+| GET    | `/api/sessions`                       | 会话列表（落盘 + 内存，按最近活动倒序） |
+| POST   | `/api/sessions/{id}/open`             | 打开历史会话：恢复上下文与文件清单 |
+| GET    | `/api/sessions/{id}/transcript`       | 落盘历史的回看视图（问答 + 工具步骤） |
+| DELETE | `/api/sessions/{id}`                  | 删除会话：归还容器并删目录     |
 | GET    | `/api/sessions/{id}/files`            | 已上传文件 + 产物清单    |
 | POST   | `/api/sessions/{id}/files`            | 上传文件            |
+| DELETE | `/api/sessions/{id}/files/{name}`     | 从会话移除文件（不删宿主副本，ADR-021） |
 | POST   | `/api/sessions/{id}/messages`         | 提问（SSE 流）       |
 | GET    | `/api/sessions/{id}/artifacts/{name}` | 下载/预览产物         |
 
@@ -628,15 +686,18 @@ uv run sandbox-agent-web --cleanup
 
 ```
 web/src/
-├── App.vue              # 布局、会话状态、SSE 事件归并、滚动跟随
+├── App.vue              # 布局、会话状态、SSE 事件归并、滚动跟随；上传入口与文件 chip 在输入框内
 ├── api.ts               # 类型化请求 + SSE 解析
 ├── types.ts             # 与后端事件一一对应的类型
 ├── components/
-│   ├── Sidebar.vue      # 上传、文件清单、新建会话
+│   ├── Sidebar.vue      # 品牌、新建会话、会话列表（切换 / 行内二次确认删除）、运行约束说明
 │   ├── ChatMessage.vue  # Markdown、工具时间线、错误提示
 │   └── ArtifactCard.vue # 图表预览与下载
 └── styles.css           # 设计变量与组件样式（无 UI 框架依赖）
 ```
+
+上传与文件清单跟着「这次提问」走，所以放在输入框里（回形针按钮 + 整框拖入 + chip 上的 × 移除），
+侧栏留给会话历史。打开页面时默认回到最近一次会话，点列表项切换、点 × 行内确认删除。
 
 
 零 UI 框架依赖，运行时只有 `vue` + `marked` + `dompurify`（打包后 gzip 约 57 KB）。

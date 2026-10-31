@@ -14,10 +14,11 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
 from sandbox_agent.agent import build_agent
 from sandbox_agent.config import Settings
+from sandbox_agent.server import store
 from sandbox_agent.server.app import create_app
 from tests.scripted_model import ScriptedChatModel, StreamingScriptedModel
 
@@ -290,3 +291,122 @@ def test_non_html_artifact_keeps_inline_type(client: TestClient, settings: Setti
     response = client.get(f"/api/sessions/{session_id}/artifacts/table.csv")
     assert response.status_code == 200
     assert "attachment" not in response.headers.get("content-disposition", "")
+
+
+def test_delete_upload_unregisters_file(client: TestClient, settings: Settings) -> None:
+
+    """移除文件只解除登记：清单不再列出，但宿主 data/ 的副本要留着（跨会话去重）。"""
+    session_id = client.post("/api/sessions").json()["id"]
+    body = Path(settings.data_dir) / "regions.csv"
+    body.parent.mkdir(parents=True, exist_ok=True)
+    body.write_text("区域,销售额\n华东,300\n", encoding="utf-8")
+
+    with body.open("rb") as handle:
+        uploaded = client.post(
+            f"/api/sessions/{session_id}/files",
+            files={"file": ("regions.csv", handle, "text/csv")},
+        )
+    assert uploaded.status_code == 200, uploaded.text
+
+    assert client.delete(f"/api/sessions/{session_id}/files/regions.csv").status_code == 200
+    listed = client.get(f"/api/sessions/{session_id}/files").json()["files"]
+    assert listed == []
+    assert body.exists(), "宿主副本被删了：别的会话还在用同一份去重文件"
+
+    # 再删一次是 404，而不是静默成功
+    again = client.delete(f"/api/sessions/{session_id}/files/regions.csv")
+    assert again.status_code == 404
+
+
+def test_session_list_and_transcript(client: TestClient, settings: Settings) -> None:
+    """左侧栏列表：空会话不占位，落盘过的会话要带标题与问答。"""
+    session_id = client.post("/api/sessions").json()["id"]
+    assert client.get("/api/sessions").json()["sessions"] == []
+
+    directory = settings.workspace_dir / session_id
+    store.write_state(
+        directory,
+        title="各区域销售额？",
+        turns=1,
+        files=[],
+        messages=store.dump_history(
+            [
+                HumanMessage(content="各区域销售额？"),
+                AIMessage(content="华东 300，华南 200。"),
+            ]
+        ),
+    )
+
+    listed = client.get("/api/sessions").json()["sessions"]
+    assert [item["id"] for item in listed] == [session_id]
+    assert listed[0]["title"] == "各区域销售额？"
+    assert listed[0]["turns"] == 1
+    assert listed[0]["live"] is True
+
+    transcript = client.get(f"/api/sessions/{session_id}/transcript").json()
+    assert [item["role"] for item in transcript["messages"]] == ["user", "assistant"]
+    assert transcript["messages"][1]["content"].startswith("华东 300")
+
+
+def test_open_restores_files_and_history(client: TestClient, settings: Settings) -> None:
+    """重启后打开旧会话：上传清单与历史都要回来，而不是开一个空壳。"""
+    session_id = "20260101-120000-ab12"
+    directory = settings.workspace_dir / session_id
+    store.write_state(
+        directory,
+        title="复利",
+        turns=2,
+        files=[{"name": "a.csv", "size": 6, "sha256": "0" * 8}],
+        messages=store.dump_history([HumanMessage(content="复利怎么算"), AIMessage(content="用指数")]),
+    )
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    (settings.data_dir / "a.csv").write_text("x\n1\n", encoding="utf-8")
+
+    opened = client.post(f"/api/sessions/{session_id}/open")
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["id"] == session_id
+
+    files = client.get(f"/api/sessions/{session_id}/files").json()["files"]
+    assert [item["name"] for item in files] == ["a.csv"]
+
+
+def test_delete_session_removes_directory(client: TestClient, settings: Settings) -> None:
+    session_id = client.post("/api/sessions").json()["id"]
+    directory = settings.workspace_dir / session_id
+    store.write_state(directory, title="要删的", turns=1, files=[], messages=[])
+    assert directory.exists()
+
+    assert client.delete(f"/api/sessions/{session_id}").status_code == 200
+    assert not directory.exists()
+    assert client.post(f"/api/sessions/{session_id}/open").status_code == 404
+
+
+@pytest.mark.sandbox
+def test_recursion_limit_emits_partial_not_error(settings: Settings, docker_ready: None) -> None:
+    """撞步数上限发 ``partial`` 而不是 ``error``：产物要留给用户，别整块红框。"""
+    from langgraph.errors import GraphRecursionError
+
+    class _Recursed:
+        """一开口就撞上限的假智能体。"""
+
+        def invoke(self, payload: dict, config: dict | None = None, durability: object = None) -> dict:
+            raise GraphRecursionError(
+                "Recursion limit of 100 reached without hitting a stop condition."
+            )
+
+    app = create_app(settings, agent_factory=lambda _session: _Recursed())
+
+    with TestClient(app) as client:
+        sid = client.post("/api/sessions").json()["id"]
+        with client.stream("POST", f"/api/sessions/{sid}/messages", json={"content": "重活"}) as response:
+            events = _parse_sse(response.iter_lines())
+
+    names = [name for name, _ in events]
+    assert "partial" in names
+    assert "error" not in names  # 不是失败
+    assert names[-1] == "done"
+
+    payload = next(data for name, data in events if name == "partial")
+    assert payload["reason"] == "recursion_limit"
+    assert "【本轮未完成】" in payload["content"]
+    assert "SANDBOX_AGENT_MAX_STEPS" in payload["hint"]

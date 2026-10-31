@@ -126,7 +126,7 @@ def test_end_to_end(settings, docker_ready: None, tmp_path: Path) -> None:
         agent = build_agent(session, model=ScriptedChatModel(responses=_script()))
         result = agent.invoke(
             {"messages": [HumanMessage(content="各区域销售额排名？6 月有异常吗？")]},
-            config={"recursion_limit": 40},
+            config={"recursion_limit": 40, "configurable": {"thread_id": "e2e"}},
         )
     finally:
         session.close()
@@ -204,7 +204,7 @@ def test_skill_end_to_end(settings, docker_ready: None, tmp_path: Path) -> None:
         agent = build_agent(session, model=ScriptedChatModel(responses=_skill_script()))
         result = agent.invoke(
             {"messages": [HumanMessage(content="ntn1.json 做一下接入时延分析")]},
-            config={"recursion_limit": 40},
+            config={"recursion_limit": 40, "configurable": {"thread_id": "e2e"}},
         )
     finally:
         session.close()
@@ -261,13 +261,16 @@ def test_multiturn_reuses_variables(settings, docker_ready: None, tmp_path: Path
     ]
 
     session = Session.create(settings)
-    history: list = []
     console = Console(file=io.StringIO(), width=100)
     try:
         session.upload(sample)
         agent = build_agent(session, model=ScriptedChatModel(responses=responses))
-        run_turn(session, agent, history, "各区域销售额排名？", console, verbose=False)
-        run_turn(session, agent, history, "只看华南呢？", console, verbose=False)
+        run_turn(session, agent, "各区域销售额排名？", console, verbose=False)
+        run_turn(session, agent, "只看华南呢？", console, verbose=False)
+        # 上下文在 checkpointer 里：从 thread 读回来断言，而不是内存里的 list
+        history = agent.get_state(
+            {"configurable": {"thread_id": session.thread_id}}
+        ).values["messages"]
     finally:
         session.close()
 

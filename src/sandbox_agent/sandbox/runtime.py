@@ -36,7 +36,7 @@ from llm_sandbox.exceptions import ContainerError, SandboxError, SandboxTimeoutE
 from ..charts import ChartMeta, ChartSpecError, load_chart
 from ..config import Settings
 from ..ingest import StagedFile
-from ..trace import Tracer
+from ..trace import TraceSink
 from .docker_env import ensure_docker_endpoint
 from .kernel import _EMIT_BOOTSTRAP, open_clean_session
 from .policy import Finding, scan_code
@@ -188,7 +188,7 @@ class SandboxRuntime:
         self,
         settings: Settings,
         workspace_dir: Path,
-        tracer: Tracer,
+        tracer: TraceSink,
         *,
         pool: LeasePool | None = None,
     ) -> None:
@@ -428,6 +428,25 @@ class SandboxRuntime:
             if synced:
                 self._tracer.event("upload_replay", files=synced)
             return synced
+
+    def remove_upload(self, name: str) -> None:
+        """把已上传文件从容器里删掉。
+
+        宿主 ``data/`` 里的副本**不动**：它按「文件名 + 内容哈希」跨会话去重复用
+        （见 ``ingest.stage_file``），删掉会连带毁掉别的会话正在用的同一份数据。
+        这里只保证「本会话容器里不再有它」，下一轮重租也不会再拷回去。
+        """
+        remote = f"{DATA_DIR}/{name}"
+        with self._lock:
+            # 先销账再删文件：顺序反过来的话，删的过程中换租会被 sync_uploads 重新拷回
+            self._uploaded.pop(remote, None)
+            if self._session is None:
+                return  # 没租到容器，本来就没有副本
+            try:
+                self._session.execute_command(f"rm -f {shlex.quote(remote)}")
+            except (SandboxError, DockerException) as exc:
+                raise SandboxUnavailable(f"移除文件失败：{exc}") from exc
+            self._tracer.event("upload_removed", filename=name, remote=remote)
 
     def sync_skills(self, skills: list[Any] | None = None) -> list[str]:
         """把技能脚本与参考文件重放进容器（幂等）。

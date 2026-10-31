@@ -1,4 +1,27 @@
 services:
+  # 会话历史库：docker compose -f docker/compose.yaml --profile db up -d --wait
+  # 宿主机 5432 常被本机原生 PostgreSQL 占着，这里固定映射到 5433：
+  # 连接串 postgresql://sandbox:sandbox@127.0.0.1:5433/sandbox_agent
+  db:
+    image: postgres:17-alpine
+    profiles: ["db"]
+    environment:
+      POSTGRES_USER: sandbox
+      POSTGRES_PASSWORD: sandbox
+      POSTGRES_DB: sandbox_agent
+      # 中文标题不需要排序规则，指定 C locale 让 initdb 更快也更可预测
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    ports:
+      - "5433:5432"
+    # --wait 依赖健康检查：起完再连，才不会在第一轮 setup() 上撞 connection refused
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sandbox -d sandbox_agent"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - sandbox-agent-pg:/var/lib/postgresql/data
+
   # 只负责构建运行时镜像：docker compose --profile build run --rm runtime
   runtime:
     build:
@@ -26,3 +49,6 @@ services:
     init: true
     tmpfs:
       - /tmp:rw,nosuid,size=128m
+
+volumes:
+  sandbox-agent-pg:

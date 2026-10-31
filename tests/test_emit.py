@@ -15,6 +15,7 @@ from sandbox_agent.runner import execute_turn
 from sandbox_agent.sandbox.runtime import EMIT_PREFIX, ExecResult, parse_emits
 from sandbox_agent.tools.execute import render_result
 from sandbox_agent.verify import resolve_refs
+from tests.fakes import ThreadedFakeAgent, fake_session
 
 
 def _line(key: str, raw: str) -> str:
@@ -173,24 +174,22 @@ def test_resolve_ignores_spaced_chinese_name() -> None:
 # ---------------------------------------------------------------- 格式返工
 
 
-class _SeqAgent:
-    """按调用次数返回不同消息的假 agent，用来测"第一次不引用、第二次引用"。"""
+class _SeqAgent(ThreadedFakeAgent):
+    """按调用次数返回不同消息，用来测"第一次不引用、第二次引用"。
+
+    继承 ``ThreadedFakeAgent`` 才有 thread 语义（``invoke`` 只收增量、返回全量）；
+    工具登记 ``emit()`` 这类副作用通过 ``before_invoke`` 注入。
+    """
 
     def __init__(self, responses: list[list], *, runtime=None, emits: dict | None = None, boom: bool = False):
-        self.responses = responses
+        def inject(call: int) -> None:
+            if call == 1 and runtime is not None and emits:
+                runtime.emits.update(emits)
+
+        super().__init__(responses, fail_on=2 if boom else None, before_invoke=inject)
         self.runtime = runtime
         self.emits = emits or {}
         self.boom = boom
-        self.calls = 0
-
-    def invoke(self, payload: dict, config: dict | None = None):
-        self.calls += 1
-        if self.calls == 1 and self.runtime is not None and self.emits:
-            self.runtime.emits.update(self.emits)
-        if self.boom and self.calls == 2:
-            raise RuntimeError("revision exploded")
-        index = min(self.calls - 1, len(self.responses) - 1)
-        return {"messages": list(payload["messages"]) + self.responses[index]}
 
 
 def _runtime() -> SimpleNamespace:
@@ -198,19 +197,7 @@ def _runtime() -> SimpleNamespace:
 
 
 def _session(settings, directory):
-    from sandbox_agent.trace import Tracer
-
-    return SimpleNamespace(
-        settings=settings,
-        directory=directory,
-        tracer=Tracer(directory / "trace.jsonl", "sid"),
-        runtime=_runtime(),
-        uploads={},
-        pinned_skills=set(),
-        turn_seq=0,
-        ensure_runtime=lambda **_: True,
-        attachment_note=lambda: "",
-    )
+    return fake_session(settings, directory, runtime=_runtime())
 
 
 def _tool_msg() -> object:
@@ -238,7 +225,7 @@ def test_revision_triggers_when_emitted_but_not_referenced(settings: Settings, t
         emits={"total": 2815766},
     )
 
-    outcome = execute_turn(session, agent, [], "总额多少？")
+    outcome = execute_turn(session, agent, "总额多少？")
 
     assert agent.calls == 2, "应当触发一次返工"
     assert outcome.rewrites == 1
@@ -255,7 +242,7 @@ def test_no_revision_when_answer_already_cites(settings: Settings, tmp_path: Pat
         emits={"total": 2815766},
     )
 
-    outcome = execute_turn(session, agent, [], "总额多少？")
+    outcome = execute_turn(session, agent, "总额多少？")
 
     assert agent.calls == 1
     assert outcome.rewrites == 0
@@ -267,7 +254,7 @@ def test_no_revision_without_emits(settings: Settings, tmp_path: Path) -> None:
     session = _session(settings, tmp_path)
     agent = _SeqAgent([[_ai_call(), AIMessage(content="总额 2,815,766 元。")]])
 
-    outcome = execute_turn(session, agent, [], "总额多少？")
+    outcome = execute_turn(session, agent, "总额多少？")
 
     assert agent.calls == 1
     assert outcome.rewrites == 0
@@ -286,7 +273,7 @@ def test_revision_failure_keeps_first_answer(settings: Settings, tmp_path: Path)
         boom=True,
     )
 
-    outcome = execute_turn(session, agent, [], "总额多少？")
+    outcome = execute_turn(session, agent, "总额多少？")
 
     assert agent.calls == 2
     assert outcome.rewrites == 0
@@ -304,7 +291,7 @@ def test_revision_can_be_disabled(settings: Settings, tmp_path: Path) -> None:
         emits={"total": 2815766},
     )
 
-    outcome = execute_turn(session, agent, [], "总额多少？")
+    outcome = execute_turn(session, agent, "总额多少？")
 
     assert agent.calls == 1
     assert outcome.rewrites == 0

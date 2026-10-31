@@ -22,6 +22,9 @@ dependencies = [
     "clickhouse-connect>=1.11,<2.0",
     "pyarrow>=18.0",
     "deepagents>=0.7.30,<0.8.0",
+    "langgraph>=1.2,<2.0",
+    "langgraph-checkpoint-postgres>=3.2.0",
+    "psycopg[binary,pool]>=3.3.6",
 ]
 
 [project.scripts]
@@ -48,7 +51,10 @@ ignore = ["E501", "RUF001", "RUF002", "RUF003"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["sandbox: requires a running Docker daemon"]
+markers = [
+    "sandbox: requires a running Docker daemon",
+    "pg: requires a running PostgreSQL (SANDBOX_AGENT_TEST_PG_DSN)",
+]
 
 [build-system]
 requires = ["hatchling"]

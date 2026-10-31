@@ -225,7 +225,11 @@ def test_agent_system_prompt_lists_skills(tmp_path: Path) -> None:
 
     session = SimpleNamespace(settings=settings, runtime=SimpleNamespace(), pinned_skills=set())
     agent = build_agent(session, model=SpyModel(responses=[AIMessage(content="ok")]))
-    agent.invoke({"messages": [HumanMessage(content="hi")]}, config={"recursion_limit": 5})
+    # 带 checkpointer 的图必须给 thread_id，否则 langgraph 直接拒绝执行
+    agent.invoke(
+        {"messages": [HumanMessage(content="hi")]},
+        config={"recursion_limit": 5, "configurable": {"thread_id": "t1"}},
+    )
 
     system = captured["system"]
     assert "## 技能（Skills）" in system  # 中间件注入的技能段

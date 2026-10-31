@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import BaseMessage
 from pydantic import ValidationError
 from rich.console import Console
 from rich.markdown import Markdown
@@ -240,14 +239,13 @@ _changed_artifacts = changed_artifacts
 def run_turn(
     session: Session,
     agent: Any,
-    history: list[BaseMessage],
     question: str,
     console: Console,
     verbose: bool,
 ) -> None:
     echo = ToolEcho(console, verbose=verbose)
     with console.status("[cyan]分析中…[/cyan]", spinner="dots"):
-        outcome = execute_turn(session, agent, history, question, callbacks=[echo])
+        outcome = execute_turn(session, agent, question, callbacks=[echo])
 
     if outcome.interrupted:
         console.print("\n[yellow]已中断本轮。沙箱状态保留，可以继续追问。[/yellow]")
@@ -275,7 +273,6 @@ def run_turn(
 
 
 def interactive(session: Session, agent: Any, console: Console, verbose: bool) -> None:
-    history: list[BaseMessage] = []
     _print_banner(console, session, session.settings)
 
     while True:
@@ -306,8 +303,9 @@ def interactive(session: Session, agent: Any, console: Console, verbose: bool) -
             elif command == "/trace":
                 _print_trace(session, console)
             elif command == "/clear":
-                history.clear()
-                console.print("[green]已清空对话历史（沙箱变量保留）。[/green]")
+                # 上下文在 checkpointer 里：换一个 thread 就是清空，不碰沙箱
+                session.thread_id = f"{session.session_id}#{time.strftime('%H%M%S')}"
+                console.print("[green]已清空对话上下文（沙箱变量保留）。[/green]")
             elif command == "/restart":
                 with console.status("重建沙箱容器…", spinner="dots"):
                     session.runtime.reset()
@@ -316,7 +314,7 @@ def interactive(session: Session, agent: Any, console: Console, verbose: bool) -
                 console.print(f"[yellow]未知命令 {command}，输入 /help 查看。[/yellow]")
             continue
 
-        run_turn(session, agent, history, line, console, verbose)
+        run_turn(session, agent, line, console, verbose)
 
     console.print("[dim]正在关闭沙箱容器…[/dim]")
 
@@ -372,8 +370,7 @@ def main(argv: list[str] | None = None) -> int:
         question = " ".join(args.question).strip()
 
         if question:
-            history: list[BaseMessage] = []
-            run_turn(session, agent, history, question, console, args.verbose)
+            run_turn(session, agent, question, console, args.verbose)
         else:
             interactive(session, agent, console, args.verbose)
         return 0

@@ -10,7 +10,19 @@ import json
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
+
+
+@runtime_checkable
+class TraceSink(Protocol):
+    """轨迹落点。文件与 PostgreSQL 两种实现，``Session`` 只依赖这个协议。"""
+
+    @property
+    def path(self) -> Path: ...
+
+    def event(self, event: str, **fields: Any) -> None: ...
+
+    def close(self) -> None: ...
 
 
 class Tracer:
@@ -43,3 +55,22 @@ class Tracer:
         with self._lock:
             if not self._fh.closed:
                 self._fh.close()
+
+
+class FanoutTracer:
+    """迁移期双写（``trace_backend=both``）：两边都记，用来核对条数是否一致。"""
+
+    def __init__(self, *sinks: TraceSink) -> None:
+        self._sinks = [sink for sink in sinks if sink is not None]
+
+    @property
+    def path(self) -> Path:
+        return self._sinks[0].path if self._sinks else Path("trace")
+
+    def event(self, event: str, **fields: Any) -> None:
+        for sink in self._sinks:
+            sink.event(event, **fields)
+
+    def close(self) -> None:
+        for sink in self._sinks:
+            sink.close()

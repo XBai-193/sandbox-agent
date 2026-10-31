@@ -16,11 +16,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from langchain_core.messages import BaseMessage
+
 from .config import Settings
 from .ingest import StagedFile, stage_file
 from .sandbox.pool import LeasePool, LeaseTimeout
 from .sandbox.runtime import SandboxRuntime, SandboxUnavailable
-from .trace import Tracer
+from .trace import Tracer, TraceSink
 
 logger = logging.getLogger(__name__)
 
@@ -30,12 +32,19 @@ class Session:
     settings: Settings
     session_id: str
     directory: Path
-    tracer: Tracer
+    tracer: TraceSink
     runtime: SandboxRuntime
     pool: LeasePool | None = None
     uploads: dict[str, StagedFile] = field(default_factory=dict)
     # 已经 pin 过的技能：同一会话不重复注入正文，否则历史会被技能全文撑爆
     pinned_skills: set[str] = field(default_factory=set)
+    # 与 checkpointer 对齐的 thread 标识：历史不再常驻内存，由这个 id 指向
+    thread_id: str = ""
+    # 失败/中断的轮次里没能落进 thread 的提问 id：下一轮开头顺手删掉，
+    # 避免"半截问题"留在上下文里（删除前必须先与当前 state 的 id 求交，见 ADR-023）
+    pending_removal_ids: list[str] = field(default_factory=list)
+    # 老会话首次对话的播种来源（从历史库读最近 N 轮），用一次即置空
+    seed_messages_fn: Callable[[], list[BaseMessage]] | None = None
     # 轮次序号：exec 事件只在本轮内唯一，靠它才能把 turn 与它产生的 exec 串起来
     turn_seq: int = field(default=0, init=False)
     _closed: bool = field(default=False, init=False)
@@ -47,30 +56,47 @@ class Session:
         session_id: str | None = None,
         *,
         pool: LeasePool | None = None,
+        turn_seq: int = 0,
+        files: list[dict[str, Any]] | None = None,
+        tracer: TraceSink | None = None,
     ) -> Session:
-        """``pool=None`` 时保持旧语义（立即建容器，CLI 走这条）；否则只登记，等首次使用再租。"""
+        """``pool=None`` 时保持旧语义（立即建容器，CLI 走这条）；否则只登记，等首次使用再租。
+
+        ``session_id`` + ``turn_seq`` + ``files`` 用于**恢复**一个落盘会话：目录已存在时
+        ``mkdir(exist_ok=True)`` 直接复用，轮次接着旧的编号往下走。
+        ``tracer`` 可注入 PG 实现；不传则写 ``workspace/<id>/trace.jsonl``。
+        """
         settings.ensure_dirs()
         sid = session_id or f"{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
         directory = settings.workspace_dir / sid
         directory.mkdir(parents=True, exist_ok=True)
-        tracer = Tracer(directory / "trace.jsonl", sid)
-        runtime = SandboxRuntime(settings, directory, tracer, pool=pool)
+        sink = tracer if tracer is not None else Tracer(directory / "trace.jsonl", sid)
+        runtime = SandboxRuntime(settings, directory, sink, pool=pool)
         session = cls(
             settings=settings,
             session_id=sid,
             directory=directory,
-            tracer=tracer,
+            tracer=sink,
             runtime=runtime,
             pool=pool,
         )
+        session.turn_seq = turn_seq
+        session.thread_id = sid
+        session.restore_uploads(files or [])
         runtime.bind_upload_source(session.uploads)
         if pool is None:
             try:
                 runtime.start()
             except SandboxUnavailable:
-                tracer.close()
+                sink.close()
                 raise
-        tracer.event("session_start", model=settings.model, image=settings.image, pooled=pool is not None)
+        sink.event(
+            "session_start",
+            model=settings.model,
+            image=settings.image,
+            pooled=pool is not None,
+            restored=bool(session_id),
+        )
         return session
 
     # ------------------------------------------------------------------ 容器
@@ -108,6 +134,24 @@ class Session:
         self.tracer.event("session_release", **self.runtime.stats)
 
     # ------------------------------------------------------------------ 文件
+    def restore_uploads(self, items: list[dict[str, Any]]) -> None:
+        """恢复落盘的文件清单：宿主副本已不在的条目直接跳过（用户可能清过 data/）。"""
+        for item in items:
+            name = str(item.get("name") or "")
+            if not name or name in self.uploads:
+                continue
+            host = self.settings.data_dir / name
+            if not host.is_file():
+                logger.warning("会话 %s 的文件已不在 data/，跳过恢复：%s", self.session_id, name)
+                continue
+            self.uploads[name] = StagedFile(
+                host_path=host,
+                name=name,
+                size_bytes=int(item.get("size") or host.stat().st_size),
+                sha256=str(item.get("sha256") or ""),
+                suffix=host.suffix.lower(),
+            )
+
     def upload(self, source: Path) -> StagedFile:
         """落盘 → 校验 → 登记。容器缺席时不阻塞，等租到容器再统一重放。"""
         staged = stage_file(source, self.settings.data_dir, self.settings.max_upload_mb)
@@ -119,6 +163,22 @@ class Session:
             # 池满不该影响上传成功，排队留给首次提问
             self.ensure_runtime(wait=False)
         return staged
+
+    def drop_upload(self, name: str) -> bool:
+        """从会话里移除一个已上传文件；返回是否真的删掉了。
+
+        只解除登记，不删宿主 ``data/`` 里的副本——那份文件按内容哈希被多个会话共享。
+        容器不可用时不算失败：下次重租按 ``uploads`` 重放，文件自然不会再出现。
+        """
+        if name not in self.uploads:
+            return False
+        try:
+            self.runtime.remove_upload(name)
+        except SandboxUnavailable:
+            logger.warning("会话 %s 移除文件时沙箱不可用：%s", self.session_id, name)
+        del self.uploads[name]
+        self.tracer.event("file_dropped", name=name)
+        return True
 
     def register_exported(self, staged: StagedFile) -> None:
         """把程序生成的产物（如 ClickHouse 导出的 parquet）登记并送进沙箱。
@@ -145,6 +205,17 @@ class Session:
             return ""
         items = "、".join(f"{name}（{item.size_human}）" for name, item in self.uploads.items())
         return f"【可用数据文件】{items}\n"
+
+    def seed_messages(self) -> list[BaseMessage]:
+        """老会话第一次提问时的上下文播种：只给一次，失败重试不会重复注入。"""
+        if self.seed_messages_fn is None:
+            return []
+        source, self.seed_messages_fn = self.seed_messages_fn, None
+        try:
+            return list(source())
+        except Exception:  # noqa: BLE001 - 播种失败就当新会话，不能挡住这一轮
+            logger.warning("会话 %s 的历史播种失败，按新会话继续", self.session_id, exc_info=True)
+            return []
 
     # ------------------------------------------------------------------ 观测
     @property

@@ -23,7 +23,9 @@ from langchain_core.messages import BaseMessage
 from ..agent import build_agent
 from ..config import Settings
 from ..sandbox.pool import LeasePool
-from ..session import Session
+from ..session import Session, new_session_id
+from . import store
+from .history import HistoryStore, Transcript, make_history_store
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +39,6 @@ class WebSession:
     id: str
     session: Session
     agent: Any
-    history: list[BaseMessage] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
     last_active: float = field(default_factory=time.time)
 
@@ -52,10 +53,19 @@ class SessionManager:
         agent_factory: Callable[[Session], Any] | None = None,
         *,
         pool: LeasePool | None = None,
+        store_: HistoryStore | None = None,
+        checkpointer: Any | None = None,
+        tracer_factory: Callable[[str], Any] | None = None,
     ) -> None:
         self._settings = settings
         self._max = settings.max_sessions
-        self._agent_factory = agent_factory or build_agent
+        self._store = store_ or make_history_store(settings)
+        self._checkpointer = checkpointer
+        self._tracer_factory = tracer_factory
+        # 上下文由 checkpointer 提供：默认工厂要把它注进去，否则每个会话各有一份新历史
+        self._agent_factory = agent_factory or (
+            lambda session: build_agent(session, checkpointer=checkpointer)
+        )
         self._sessions: dict[str, WebSession] = {}
         self._lock = threading.Lock()
         self._pool = pool
@@ -77,22 +87,35 @@ class SessionManager:
         return self._pool.stats()
 
     # ------------------------------------------------------------------ 生命周期
+    def _make_tracer(self, session_id: str) -> Any:
+        return self._tracer_factory(session_id) if self._tracer_factory is not None else None
+
     def create(self) -> WebSession:
-        """只登记会话，不建容器。"""
+        """只登记会话，不建容器。
+
+        存储与建 Session 都在**全局锁外**完成：PG 慢或超时不该把注册表锁住，
+        否则一次网络抖动会让所有会话的列表/删除一起卡住。
+        """
         if self.count >= self._max:
             self.release_idle_leases(force=True)
+        session_id = new_session_id()
+        # 先有会话行，轨迹事件的外键才成立（PG 后端）；文件后端只是建目录
+        self._store.create_session(session_id)
+        started = time.perf_counter()
+        session = Session.create(
+            self._settings, session_id, pool=self._pool, tracer=self._make_tracer(session_id)
+        )
+        web_session = WebSession(
+            id=session.session_id,
+            session=session,
+            agent=self._agent_factory(session),
+        )
         with self._lock:
             if len(self._sessions) >= self._max:
+                session.close()
                 raise SessionCapacityError(
                     f"会话数已达上限 {self._max}，请关闭不用的标签页后再试"
                 )
-            started = time.perf_counter()
-            session = Session.create(self._settings, pool=self._pool)
-            web_session = WebSession(
-                id=session.session_id,
-                session=session,
-                agent=self._agent_factory(session),
-            )
             self._sessions[web_session.id] = web_session
         logger.info(
             "会话 %s 已登记（%.3fs，容器将在首次提问/上传时租借，当前 %d/%d）",
@@ -111,6 +134,79 @@ class SessionManager:
         web_session.touch()
         return web_session
 
+    # ------------------------------------------------------------------ 历史会话
+    def list_sessions(self) -> list[dict[str, Any]]:
+        """落盘会话 + 内存中的实时状态：重启后列表还在，正开着的会标 live。"""
+        with self._lock:
+            live = set(self._sessions)
+        return self._store.list_sessions(live)
+
+    def transcript(self, session_id: str) -> Transcript | None:
+        return self._store.transcript(session_id)
+
+    def open_existing(self, session_id: str) -> WebSession:
+        """打开一个落盘会话：已在内存就直接用，否则按存储重建。"""
+        with self._lock:
+            existing = self._sessions.get(session_id)
+        if existing is not None:
+            existing.touch()
+            return existing
+
+        row = self._store.get_session(session_id)
+        if row is None:
+            raise KeyError(session_id)
+
+        if self.count >= self._max:
+            self.release_idle_leases(force=True)
+        with self._lock:
+            if session_id in self._sessions:
+                return self._sessions[session_id]
+            if len(self._sessions) >= self._max:
+                raise SessionCapacityError(f"会话数已达上限 {self._max}，请先关掉不用的会话")
+            session = Session.create(
+                self._settings,
+                session_id,
+                pool=self._pool,
+                turn_seq=row.turn_seq,
+                files=row.uploads,
+                tracer=self._make_tracer(session_id),
+            )
+            # 老会话的上下文在首次对话时才播种进 thread：零额外写，
+            # 也避免在没有 agent 的情况下 update_state 撞上 as_node 歧义（ADR-023）
+            session.seed_messages_fn = (
+                lambda sid=session_id: self._store.load_window(sid, self._settings.history_turns)
+            )
+            web_session = WebSession(
+                id=session_id,
+                session=session,
+                agent=self._agent_factory(session),
+            )
+            self._sessions[session_id] = web_session
+        logger.info(
+            "会话 %s 已从存储恢复（%d 轮 / %d 个文件）",
+            session_id,
+            web_session.session.turn_seq,
+            len(web_session.session.uploads),
+        )
+        return web_session
+
+    def persist(self, web_session: WebSession, *, new_messages: list[BaseMessage] | None = None) -> None:
+        """把本轮新增消息与元信息写回存储。失败只告警：不能因为落盘坏了就让这轮回答丢掉。"""
+        session = web_session.session
+        try:
+            previous = self._store.get_session(session.session_id)
+            title = (previous.title if previous else "") or store.title_from_history(list(new_messages or []))
+            self._store.persist(
+                session.session_id,
+                # 标题只在第一次提问时定下来，之后不再变（历史被裁剪也不会丢）
+                title=title or None,
+                turn_seq=session.turn_seq,
+                uploads=store.file_entries(session.uploads),
+                new_messages=list(new_messages or []),
+            )
+        except Exception:  # noqa: BLE001 - 落盘是附属动作
+            logger.warning("会话 %s 状态落盘失败", session.session_id, exc_info=True)
+
     def drop(self, session_id: str) -> bool:
         with self._lock:
             web_session = self._sessions.pop(session_id, None)
@@ -120,6 +216,24 @@ class SessionManager:
             web_session.session.close()
         return True
 
+    def delete(self, session_id: str) -> tuple[bool, list[tuple[str, str]]]:
+        """删会话：存储 → thread → 内存。返回 ``(是否真实存在过, 文件清单)``。
+
+        顺序是先删存储再摘内存：反过来的话，存储删失败会留下"列表里有、点开 404"的幽灵。
+        产物目录与共享副本由调用方处理（前者是垃圾，后者可能还在被别的会话引用）。
+        """
+        row = self._store.get_session(session_id)
+        dropped = self.drop(session_id)
+        existed = row is not None or dropped
+        files: list[tuple[str, str]] = []
+        if row is not None:
+            files = self._store.delete_session(session_id)
+        deleter = getattr(self._checkpointer, "delete_thread", None)
+        if deleter is not None:
+            with suppress(Exception):
+                deleter(session_id)
+        return existed, files
+
     def close_all(self) -> None:
         self._shutdown.set()
         with self._lock:
@@ -128,6 +242,8 @@ class SessionManager:
         for web_session in sessions:
             with suppress(Exception):  # 退出阶段尽力而为
                 web_session.session.close()
+        with suppress(Exception):  # 存储关闭放在会话都关掉之后（见 ADR-023 的关闭顺序）
+            self._store.close()
 
     # ------------------------------------------------------------------ 租约回收
     def release_oldest_lease(self) -> bool:

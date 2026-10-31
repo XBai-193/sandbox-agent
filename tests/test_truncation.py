@@ -7,7 +7,8 @@
 
 所以这里断言两件事：
 1. 检测得准：finish_reason=length 与 usage 顶格两条信号都要认；
-2. 续得上：自动补发的「继续」要带完整历史，续出来的内容成为本轮最终答复，并写进轨迹。
+2. 续得上：自动补发的「继续」**只发提示本身**（上下文由 checkpointer 提供），
+   续出来的内容成为本轮最终答复，并写进轨迹。
 """
 
 from __future__ import annotations
@@ -15,7 +16,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage
 
@@ -28,38 +28,12 @@ from sandbox_agent.runner import (
     summarize_llm_calls,
     truncated_response,
 )
-from sandbox_agent.trace import Tracer
 
-
-class _SequencedAgent:
-    """按调用顺序返回预置结果；元素是消息列表或异常，用来模拟"截断 → 续写"。"""
-
-    def __init__(self, batches: list[Any]) -> None:
-        self.batches = list(batches)
-        self.payloads: list[dict] = []
-
-    def invoke(self, payload: dict, config: dict | None = None) -> dict:
-        self.payloads.append(payload)
-        index = min(len(self.payloads) - 1, len(self.batches) - 1)
-        batch = self.batches[index]
-        if isinstance(batch, Exception):
-            raise batch
-        return {"messages": [*payload["messages"], *batch]}
+from .fakes import ThreadedFakeAgent, fake_session
 
 
 def _session(settings: Settings, directory: Path) -> SimpleNamespace:
-    """只保留 execute_turn 用到的接口：不碰容器，也不依赖 Session.create。"""
-    return SimpleNamespace(
-        settings=settings,
-        directory=directory,
-        tracer=Tracer(directory / "trace.jsonl", "sid"),
-        runtime=SimpleNamespace(stats={"executions": 0}),
-        uploads={},
-        pinned_skills=set(),
-        turn_seq=0,
-        ensure_runtime=lambda **_: True,
-        attachment_note=lambda: "",
-    )
+    return fake_session(settings, directory)
 
 
 def _records(directory: Path) -> list[dict]:
@@ -142,9 +116,9 @@ def test_summarize_llm_calls_records_reasoning_tokens() -> None:
 def test_truncated_turn_auto_continues(settings: Settings, tmp_path: Path) -> None:
     config = settings.model_copy(update={"max_tokens": 8192, "max_continues": 2})
     session = _session(config, tmp_path)
-    agent = _SequencedAgent([[_truncated()], [_finished()]])
+    agent = ThreadedFakeAgent([[_truncated()], [_finished()]])
 
-    outcome = execute_turn(session, agent, [], "统计主因各阶段次数和占比")
+    outcome = execute_turn(session, agent, "统计主因各阶段次数和占比")
 
     # 续出来的内容才是本轮答复：不能把半截旁白交给用户
     assert outcome.answer.startswith("## 结论")
@@ -152,12 +126,14 @@ def test_truncated_turn_auto_continues(settings: Settings, tmp_path: Path) -> No
     assert outcome.truncated is False
     assert len(agent.payloads) == 2
 
-    # 续写请求必须带完整历史，最后一条是「截断续写」提示
+    # 续写只发提示本身：上下文由 thread state 提供。重发全量既白烧 token，
+    # 没有 id 的消息还会被 add_messages 复制一份（已实测）
+    assert len(agent.payloads[1]["messages"]) == 1
     tail = agent.payloads[1]["messages"][-1]
     assert tail.type == "human"
     assert tail.content == _CONTINUE_PROMPT
-    # 截断的那条 AI 消息不能被重复投喂（历史里只能有一份）
-    contents = [message.content for message in agent.payloads[1]["messages"]]
+    # 截断的那条 AI 消息在 thread 里只能有一份
+    contents = [str(getattr(message, "content", "")) for message in agent.state]
     assert contents.count(_truncated().content) == 1
 
     turn = next(record for record in _records(tmp_path) if record["event"] == "turn")
@@ -170,9 +146,9 @@ def test_continue_disabled_marks_answer_instead(settings: Settings, tmp_path: Pa
     """关掉自动续写也不能装作没事：正文要附提示，轨迹要有记录。"""
     config = settings.model_copy(update={"max_tokens": 8192, "continue_on_truncation": False})
     session = _session(config, tmp_path)
-    agent = _SequencedAgent([[_truncated()]])
+    agent = ThreadedFakeAgent([[_truncated()]])
 
-    outcome = execute_turn(session, agent, [], "统计各阶段占比")
+    outcome = execute_turn(session, agent, "统计各阶段占比")
 
     assert len(agent.payloads) == 1
     assert outcome.continues == 0
@@ -187,9 +163,9 @@ def test_continues_stop_at_budget(settings: Settings, tmp_path: Path) -> None:
     """续写次数有上限：模型每次都截断时不能无限重试。"""
     config = settings.model_copy(update={"max_tokens": 8192, "max_continues": 2})
     session = _session(config, tmp_path)
-    agent = _SequencedAgent([[_truncated()], [_truncated("还是半截")], [_truncated("仍然半截")]])
+    agent = ThreadedFakeAgent([[_truncated()], [_truncated("还是半截")], [_truncated("仍然半截")]])
 
-    outcome = execute_turn(session, agent, [], "统计各阶段占比")
+    outcome = execute_turn(session, agent, "统计各阶段占比")
 
     assert len(agent.payloads) == 3  # 首轮 + 2 次续写
     assert outcome.continues == 2
@@ -201,9 +177,9 @@ def test_continue_failure_keeps_partial_answer(settings: Settings, tmp_path: Pat
     """续写本身报错时沿用已有结果，不要让整轮失败。"""
     config = settings.model_copy(update={"max_tokens": 8192, "max_continues": 2})
     session = _session(config, tmp_path)
-    agent = _SequencedAgent([[_truncated()], RuntimeError("gateway 502")])
+    agent = ThreadedFakeAgent([[_truncated()], RuntimeError("gateway 502")])
 
-    outcome = execute_turn(session, agent, [], "统计各阶段占比")
+    outcome = execute_turn(session, agent, "统计各阶段占比")
 
     assert outcome.error is None
     assert outcome.continues == 1
@@ -214,9 +190,9 @@ def test_continue_failure_keeps_partial_answer(settings: Settings, tmp_path: Pat
 def test_plain_turn_does_not_continue(settings: Settings, tmp_path: Path) -> None:
     """没截断就一次都不该多调——守卫不能变成常态化的二次调用。"""
     session = _session(settings, tmp_path)
-    agent = _SequencedAgent([[_finished()]])
+    agent = ThreadedFakeAgent([[_finished()]])
 
-    outcome = execute_turn(session, agent, [], "随便问问")
+    outcome = execute_turn(session, agent, "随便问问")
 
     assert len(agent.payloads) == 1
     assert outcome.continues == 0
@@ -229,9 +205,9 @@ def test_last_attempt_uses_wrap_up_prompt(settings: Settings, tmp_path: Path) ->
     """最后一次续写必须改成"收尾"：宁可给带缺口的结论，也不要再交半截计划。"""
     config = settings.model_copy(update={"max_tokens": 8192, "max_continues": 2})
     session = _session(config, tmp_path)
-    agent = _SequencedAgent([[_truncated("第一节…")], [_truncated("第二节…")], [_finished()]])
+    agent = ThreadedFakeAgent([[_truncated("第一节…")], [_truncated("第二节…")], [_finished()]])
 
-    outcome = execute_turn(session, agent, [], "统计各阶段占比")
+    outcome = execute_turn(session, agent, "统计各阶段占比")
 
     assert len(agent.payloads) == 3
     assert agent.payloads[1]["messages"][-1].content == _CONTINUE_PROMPT
@@ -245,9 +221,9 @@ def test_stalled_continue_switches_to_wrap_up(settings: Settings, tmp_path: Path
     config = settings.model_copy(update={"max_tokens": 8192, "max_continues": 3})
     session = _session(config, tmp_path)
     same = "我先确认口径——看 reason 里阶段关键词的分布。"
-    agent = _SequencedAgent([[_truncated(same)]] * 5)
+    agent = ThreadedFakeAgent([[_truncated(same)]] * 5)
 
-    outcome = execute_turn(session, agent, [], "统计各阶段占比")
+    outcome = execute_turn(session, agent, "统计各阶段占比")
 
     # 第 1 次继续 → 没新内容 → 第 2 次改收尾 → 仍没新内容 → 停（第 3 次不再烧）
     assert len(agent.payloads) == 3

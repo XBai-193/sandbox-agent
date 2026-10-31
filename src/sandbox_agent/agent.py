@@ -7,12 +7,14 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from langchain.agents import create_agent
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import BaseMessage
 from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import InMemorySaver
 
 from .config import Settings
 from .prompts import SKILL_RULES, SYSTEM_PROMPT
@@ -85,8 +87,13 @@ def build_chat_model(settings: Settings) -> Any:
     return init_chat_model(settings.model, **kwargs)
 
 
-def build_agent(session: Session, model: Any | None = None) -> Any:
-    """装配智能体。``model`` 可注入，便于用脚本模型做确定性回归测试。"""
+def build_agent(session: Session, model: Any | None = None, *, checkpointer: Any | None = None) -> Any:
+    """装配智能体。``model`` / ``checkpointer`` 可注入，便于用脚本模型做确定性回归测试。
+
+    ``checkpointer`` 必须有一个：对话上下文的唯一来源就是 thread state，没有
+    checkpointer 时 ``agent.get_state()`` 会直接抛 ``ValueError``。默认给
+    ``InMemorySaver``——进程内够用（CLI、单测），Web 端由上层注入 ``PostgresSaver``。
+    """
     tools = build_tools(session)
     logger.debug("工具清单：%s", [t.name for t in tools])
     # 技能中间件只做"发现 + 按需披露正文"，不含任何文件写入能力
@@ -96,6 +103,7 @@ def build_agent(session: Session, model: Any | None = None) -> Any:
         tools=tools,
         system_prompt=SYSTEM_PROMPT + (SKILL_RULES if middleware else ""),
         middleware=middleware,
+        checkpointer=checkpointer if checkpointer is not None else InMemorySaver(),
         name="data_analyst",
     )
 
@@ -121,26 +129,82 @@ def normalize_content(content: Any) -> str:
     return str(content)
 
 
-def trim_turns(messages: list[BaseMessage], max_turns: int) -> list[BaseMessage]:
-    """按"轮"裁剪历史，避免把 AIMessage(tool_calls) 和对应 ToolMessage 拆散。
+def starts_turn(message: Any) -> bool:
+    """默认的轮次边界：任何 human 消息都算一轮的开始。"""
+    return getattr(message, "type", "") == "human"
 
-    工具结果被裁掉是安全的：沙箱状态还在，模型可以重新读取文件复核；
-    但拆散 tool_calls 与 ToolMessage 会让 OpenAI 兼容接口直接报 400。
-    """
-    if not messages:
-        return messages
 
+def split_turns(
+    messages: list[BaseMessage], is_boundary: Callable[[Any], bool] = starts_turn
+) -> list[list[BaseMessage]]:
+    """按边界谓词把消息切成"轮"，一轮内的消息永不拆开。"""
     turns: list[list[BaseMessage]] = []
     current: list[BaseMessage] = []
     for message in messages:
-        if message.type == "human" and current:
+        if is_boundary(message) and current:
             turns.append(current)
             current = [message]
         else:
             current.append(message)
     if current:
         turns.append(current)
+    return turns
 
+
+def trim_turns(
+    messages: list[BaseMessage],
+    max_turns: int,
+    *,
+    is_boundary: Callable[[Any], bool] = starts_turn,
+) -> list[BaseMessage]:
+    """按"轮"裁剪历史，避免把 AIMessage(tool_calls) 和对应 ToolMessage 拆散。
+
+    工具结果被裁掉是安全的：沙箱状态还在，模型可以重新读取文件复核；
+    但拆散 tool_calls 与 ToolMessage 会让 OpenAI 兼容接口直接报 400。
+
+    ``is_boundary`` 可换成更严格的判据：``SkillsMiddleware`` 注入的技能正文、
+    续写/返工提示都是 HumanMessage 形状，但它们不是用户提问，按 human 切轮会把
+    一轮劈成两轮（8 轮窗口实际只剩 4 轮）。
+    """
+    if not messages or max_turns <= 0:
+        return messages
+
+    turns = split_turns(messages, is_boundary)
     if len(turns) <= max_turns:
         return messages
     return [message for turn in turns[-max_turns:] for message in turn]
+
+
+def thread_prune_ids(
+    messages: list[BaseMessage],
+    keep_turns: int,
+    *,
+    is_boundary: Callable[[Any], bool] = starts_turn,
+) -> list[str]:
+    """算出"把 thread 裁到最近 ``keep_turns`` 轮"要删掉哪些消息的 id。
+
+    为什么不直接用 :func:`trim_turns` 重发一份短列表：checkpointer 下传进去的
+    messages 走 ``add_messages`` 归并，**同 id 替换、无 id 各自补 uuid**，
+    重发短列表既删不掉旧消息，还会把没有 id 的消息复制一份。
+    正确做法是用 ``RemoveMessage`` 按 id 删除（见 ADR-023）。
+    """
+    if keep_turns <= 0 or not messages:
+        return []
+
+    turns = split_turns(messages, is_boundary)
+    if len(turns) <= keep_turns:
+        return []
+
+    dropped = [message for turn in turns[:-keep_turns] for message in turn]
+    ids: list[str] = []
+    missing = 0
+    for message in dropped:
+        message_id = getattr(message, "id", None)
+        if message_id:
+            ids.append(message_id)
+        else:
+            # 进过图的 message 一定会被 add_messages 补上 id，走到这里说明是脏数据
+            missing += 1
+    if missing:
+        logger.debug("裁剪时跳过 %d 条没有 id 的消息（无法用 RemoveMessage 删除）", missing)
+    return ids
