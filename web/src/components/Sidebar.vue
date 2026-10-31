@@ -1,36 +1,52 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 
-import type { FileItem } from '@/types'
+import type { SessionSummary } from '@/types'
 
 defineProps<{
-  files: FileItem[]
+  sessions: SessionSummary[]
+  currentId: string
   busy: boolean
   disabled: boolean
 }>()
 
 const emit = defineEmits<{
-  upload: [files: File[]]
   'new-session': []
+  select: [id: string]
+  delete: [id: string]
 }>()
 
-const dragging = ref(false)
-const input = ref<HTMLInputElement | null>(null)
+/** 二次确认不用 window.confirm：原生弹窗在深色界面里割裂，也会被部分宿主拦掉 */
+const pendingDelete = ref('')
 
-function pick(): void {
-  input.value?.click()
+/** 今天只显示时间，跨天的显示月/日——列表短，没必要上完整日期。 */
+function timeLabel(item: SessionSummary): string {
+  const raw = item.updated_at || item.created_at
+  if (!raw) return ''
+  const date = new Date(raw)
+  if (Number.isNaN(date.getTime())) return ''
+  if (date.toDateString() === new Date().toDateString()) {
+    return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+  }
+  return `${date.getMonth() + 1}/${date.getDate()}`
 }
 
-function onChange(event: Event): void {
-  const target = event.target as HTMLInputElement
-  if (target.files?.length) emit('upload', Array.from(target.files))
-  target.value = ''
+function metaLabel(item: SessionSummary): string {
+  const parts = [timeLabel(item)]
+  if (item.turns) parts.push(`${item.turns} 轮`)
+  return parts.filter(Boolean).join(' · ')
 }
 
-function onDrop(event: DragEvent): void {
-  dragging.value = false
-  const dropped = event.dataTransfer?.files
-  if (dropped?.length) emit('upload', Array.from(dropped))
+function onKey(event: KeyboardEvent, id: string): void {
+  if (event.key !== 'Enter' && event.key !== ' ') return
+  event.preventDefault()
+  emit('select', id)
+}
+
+function confirmDelete(): void {
+  const id = pendingDelete.value
+  pendingDelete.value = ''
+  if (id) emit('delete', id)
 }
 </script>
 
@@ -44,47 +60,51 @@ function onDrop(event: DragEvent): void {
       </div>
     </div>
 
-    <div class="sidebar-scroll">
-      <div class="section-title">数据文件</div>
-      <div
-        class="dropzone"
-        :class="{ dragging, disabled }"
-        role="button"
-        :tabindex="disabled ? -1 : 0"
-        @click="disabled ? undefined : pick()"
-        @keydown.enter="disabled ? undefined : pick()"
-        @dragover.prevent="dragging = !disabled"
-        @dragleave="dragging = false"
-        @drop.prevent="disabled ? undefined : onDrop($event)"
-      >
-        <strong>{{ disabled ? '会话准备中…' : '上传数据文件' }}</strong>
-        <span>Excel / CSV / JSON / Parquet</span>
-      </div>
-      <input
-        ref="input"
-        type="file"
-        hidden
-        multiple
-        accept=".csv,.tsv,.xlsx,.xls,.json,.jsonl,.parquet"
-        @change="onChange"
-      />
+    <button class="btn btn-block" :disabled="busy || disabled" @click="emit('new-session')">
+      新建会话
+    </button>
 
-      <div class="file-list" style="margin-top: 10px">
-        <div v-for="file in files" :key="file.name" class="file-item">
-          <span class="file-dot"></span>
-          <span class="file-name" :title="file.name">{{ file.name }}</span>
-          <span class="file-size">{{ file.size_human }}</span>
+    <!-- 会话列表：标题取自首个提问，点一下回到那轮对话 -->
+    <div class="session-list">
+      <div
+        v-for="item in sessions"
+        :key="item.id"
+        class="session-item"
+        :class="{ active: item.id === currentId, confirming: pendingDelete === item.id }"
+        role="button"
+        tabindex="0"
+        @click="emit('select', item.id)"
+        @keydown="onKey($event, item.id)"
+        @mouseleave="pendingDelete = ''"
+      >
+        <div v-if="pendingDelete === item.id" class="session-confirm">
+          <span>删除后无法恢复</span>
+          <button type="button" class="link-danger" @click.stop="confirmDelete">删除</button>
+          <button type="button" class="link-muted" @click.stop="pendingDelete = ''">取消</button>
         </div>
-        <div v-if="!files.length" class="empty-hint">还没有文件，先上传一份数据。</div>
+
+        <template v-else>
+          <div class="session-body">
+            <div class="session-title" :title="item.title">{{ item.title }}</div>
+            <div class="session-meta">{{ metaLabel(item) }}</div>
+          </div>
+          <button
+            class="session-del"
+            type="button"
+            title="删除会话"
+            :disabled="busy"
+            @click.stop="pendingDelete = item.id"
+          >
+            ×
+          </button>
+        </template>
       </div>
+      <div v-if="!sessions.length" class="session-empty">还没有会话，先问一句试试。</div>
     </div>
 
-    <div class="sidebar-footer">
-      <button class="btn" :disabled="busy || disabled" @click="emit('new-session')">新建会话</button>
-      <div class="facts">
-        容器断网运行 · 每次会话独立<br />
-        执行超时 90s · 变量跨轮保留
-      </div>
+    <div class="facts">
+      容器断网运行 · 每个会话独立<br />
+      执行超时 90s · 变量跨轮保留
     </div>
   </aside>
 </template>

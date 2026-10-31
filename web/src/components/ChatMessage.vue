@@ -175,6 +175,9 @@ const showThinking = computed(
     <template v-else>
       <div class="msg-head">
         <span>分析助手</span>
+        <span v-if="message.partial" class="badge-partial" title="撞单轮步数上限，本轮没跑完">
+          本轮未完成
+        </span>
         <span v-if="message.executions !== undefined">· {{ message.executions }} 次执行</span>
         <span v-if="message.elapsed">· {{ message.elapsed.toFixed(1) }}s</span>
       </div>

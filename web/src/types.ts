@@ -5,6 +5,26 @@ export interface SessionInfo {
   timeout_s: number
 }
 
+/** 左侧栏的一行：来自 state.json，重启后仍在 */
+export interface SessionSummary {
+  id: string
+  title: string
+  turns: number
+  files: number
+  created_at: string
+  updated_at: string
+  /** 是否正在服务端内存里（能直接接着聊） */
+  live: boolean
+}
+
+/** 回看用的问答：只有落盘的历史，没有思考正文 */
+export interface TranscriptMessage {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  tools?: ToolStep[]
+}
+
 export interface FileItem {
   name: string
   size: number
@@ -67,6 +87,8 @@ export interface ChatMessage {
   trailingReasoning?: ReasoningBlock
   error?: string
   hint?: string
+  /** 撞单轮步数上限：正文是宿主拼的收尾说明，不是模型回答，所以单独标记 */
+  partial?: { reason: string; executions: number; files: number }
   executions?: number
   elapsed?: number
   /** 池满排队信息（等到容器后清空） */
@@ -82,5 +104,6 @@ export type StreamEvent =
   | { type: 'tool_end'; id: string; summary: string; output?: string; ok: boolean }
   | { type: 'artifact'; name: string; url: string; size: number; kind?: string }
   | { type: 'message'; content: string }
+  | { type: 'partial'; content: string; reason: string; executions: number; files: number; hint: string }
   | { type: 'error'; message: string; hint: string }
   | { type: 'done'; executions: number; elapsed_s: number }

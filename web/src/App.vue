@@ -1,7 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 
-import { createSession, deleteSession, listFiles, sendMessage, uploadFile } from './api'
+import {
+  createSession,
+  deleteFile,
+  deleteSession,
+  listFiles,
+  listSessions,
+  loadTranscript,
+  openSession,
+  sendMessage,
+  uploadFile,
+} from './api'
 import ChatMessage from './components/ChatMessage.vue'
 import Sidebar from './components/Sidebar.vue'
 import type {
@@ -10,7 +20,9 @@ import type {
   FileItem,
   ReasoningBlock,
   SessionInfo,
+  SessionSummary,
   StreamEvent,
+  ToolStep,
 } from './types'
 
 const SUGGESTIONS = ['各区域销售额排名如何？', '6 月有没有异常？', '只看华南，画月度趋势图']
@@ -19,6 +31,7 @@ const SUGGESTIONS = ['各区域销售额排名如何？', '6 月有没有异常�
 const REASONING_LIMIT = 8000
 
 const session = ref<SessionInfo | null>(null)
+const sessions = ref<SessionSummary[]>([])
 const files = ref<FileItem[]>([])
 const messages = ref<ChatMessageType[]>([])
 const busy = ref(false)
@@ -30,6 +43,10 @@ const elapsed = ref(0)
 const scroller = ref<HTMLElement | null>(null)
 const content = ref<HTMLElement | null>(null)
 const composer = ref<HTMLTextAreaElement | null>(null)
+// 上传入口在输入框内：拖拽高亮、隐藏的 file input、正在移除的文件名
+const dragging = ref(false)
+const attachInput = ref<HTMLInputElement | null>(null)
+const removing = ref('')
 
 let timer: number | undefined
 let observer: ResizeObserver | undefined
@@ -79,6 +96,27 @@ function pushToken(target: ChatMessageType, text: string): void {
 
 const ready = computed(() => Boolean(session.value) && !bootError.value)
 const canSend = computed(() => ready.value && !busy.value && input.value.trim().length > 0)
+const currentTitle = computed(
+  () => sessions.value.find((item) => item.id === session.value?.id)?.title || '新会话',
+)
+
+/** 侧栏列表：当前的空会话服务端不返回，这里补一条，否则刚点"新建"就看不到自己在哪儿。 */
+const sidebarSessions = computed<SessionSummary[]>(() => {
+  const id = session.value?.id
+  if (!id || sessions.value.some((item) => item.id === id)) return sessions.value
+  return [
+    {
+      id,
+      title: '新会话',
+      turns: 0,
+      files: files.value.length,
+      created_at: '',
+      updated_at: '',
+      live: true,
+    },
+    ...sessions.value,
+  ]
+})
 
 function uid(): string {
   return Math.random().toString(36).slice(2, 10)
@@ -150,14 +188,110 @@ async function bootstrap(): Promise<void> {
   booting.value = true
   bootError.value = ''
   try {
-    session.value = await createSession()
-    await refreshFiles()
+    await refreshSessions()
+    // 接着上次：有历史就进最近一个，省得每刷一次页面就多一个空会话
+    const latest = sessions.value[0]
+    if (latest) await activate(latest.id)
+    else await startNewSession()
   } catch (error) {
     bootError.value = messageOf(error)
   } finally {
     booting.value = false
+    await nextTick()
+    composer.value?.focus()
   }
   await scrollToBottom()
+}
+
+async function refreshSessions(): Promise<void> {
+  const data = await listSessions()
+  sessions.value = data.sessions
+}
+
+/** 新建一个空会话；旧会话原样留在列表里，不再删除。 */
+async function startNewSession(): Promise<void> {
+  session.value = await createSession()
+  messages.value = []
+  files.value = []
+  fileError.value = ''
+  await refreshSessions()
+}
+
+/** 打开一个会话：恢复服务端上下文 + 回看落盘的问答 + 取回文件与产物。 */
+async function activate(id: string): Promise<void> {
+  session.value = await openSession(id)
+  fileError.value = ''
+  const [transcript, data] = await Promise.all([loadTranscript(id), listFiles(id)])
+  files.value = data.files
+  messages.value = transcript.messages.map((item) => ({
+    id: `${id}-${item.id}`,
+    role: item.role,
+    content: item.content,
+    tools: (item.tools ?? []).map((step) => ({
+      ...step,
+      id: `${id}-${item.id}-${step.id}`,
+      running: false,
+    })),
+    artifacts: [],
+    pending: false,
+  }))
+  attachArtifacts(messages.value, data.artifacts)
+  await scrollToBottom()
+}
+
+/** 还原的问答里没有产物事件，按正文里的 [[chart:名字]] 把图挂回去。 */
+function attachArtifacts(list: ChatMessageType[], items: ArtifactItem[]): void {
+  const used = new Set<string>()
+  const key = (name: string): string =>
+    (name.split('/').pop() ?? name)
+      .replace(/\.chart\.json$/i, '')
+      .replace(/\.[a-z0-9]+$/i, '')
+      .toLowerCase()
+
+  for (const message of list) {
+    if (message.role !== 'assistant') continue
+    for (const match of message.content.matchAll(/\[\[(?:chart|artifact):\s*([^\]\n]+?)\s*\]\]/gi)) {
+      const found = items.find((item) => !used.has(item.url) && key(item.name) === key(match[1]))
+      if (found) {
+        message.artifacts.push(found)
+        used.add(found.url)
+      }
+    }
+  }
+  const rest = items.filter((item) => !used.has(item.url))
+  const last = [...list].reverse().find((message) => message.role === 'assistant')
+  if (last) last.artifacts.push(...rest)
+}
+
+async function onSelectSession(id: string): Promise<void> {
+  if (busy.value || !ready.value || id === session.value?.id) return
+  try {
+    await activate(id)
+  } catch (error) {
+    fileError.value = messageOf(error)
+    return
+  }
+  composer.value?.focus()
+}
+
+async function onDeleteSession(id: string): Promise<void> {
+  if (busy.value) return
+  try {
+    await deleteSession(id)
+  } catch (error) {
+    fileError.value = messageOf(error)
+    return
+  }
+  const wasCurrent = session.value?.id === id
+  await refreshSessions()
+  if (!wasCurrent) return
+
+  session.value = null
+  messages.value = []
+  files.value = []
+  const next = sessions.value[0]
+  if (next) await activate(next.id)
+  else await startNewSession()
 }
 
 async function refreshFiles(): Promise<void> {
@@ -179,20 +313,59 @@ async function onUpload(list: File[]): Promise<void> {
   }
 }
 
+function pickFile(): void {
+  attachInput.value?.click()
+}
+
+function onAttachChange(event: Event): void {
+  const target = event.target as HTMLInputElement
+  if (target.files?.length) void onUpload(Array.from(target.files))
+  target.value = '' // 允许重复选择同一个文件
+}
+
+function onDragOver(event: DragEvent): void {
+  if (!ready.value) return
+  event.preventDefault()
+  dragging.value = true
+}
+
+function onDragLeave(event: DragEvent): void {
+  // 光标在输入框内部的子元素之间移动也会触发 dragleave，直接关掉会闪
+  const next = event.relatedTarget as Node | null
+  if (next && (event.currentTarget as HTMLElement).contains(next)) return
+  dragging.value = false
+}
+
+function onDrop(event: DragEvent): void {
+  dragging.value = false
+  if (!ready.value) return
+  const dropped = event.dataTransfer?.files
+  if (dropped?.length) void onUpload(Array.from(dropped))
+}
+
+async function onRemoveFile(name: string): Promise<void> {
+  if (!session.value || busy.value || removing.value) return
+  fileError.value = ''
+  removing.value = name
+  try {
+    await deleteFile(session.value.id, name)
+    files.value = files.value.filter((item) => item.name !== name)
+  } catch (error) {
+    fileError.value = `${name}：${messageOf(error)}`
+  } finally {
+    removing.value = ''
+  }
+}
+
 async function onNewSession(): Promise<void> {
   if (busy.value) return
-  const current = session.value
-  session.value = null
-  messages.value = []
-  files.value = []
-  if (current) {
-    try {
-      await deleteSession(current.id)
-    } catch {
-      /* 会话可能已被回收，忽略 */
-    }
+  // 已经在一个空会话里：不重复建，避免列表被"还没有对话"的壳塞满
+  if (session.value && !messages.value.length && !files.value.length) {
+    composer.value?.focus()
+    return
   }
-  await bootstrap()
+  await startNewSession()
+  composer.value?.focus()
 }
 
 function startTimer(): void {
@@ -295,6 +468,20 @@ function applyEvent(target: ChatMessageType, event: StreamEvent): void {
       settleReasoning(target)
       target.content = event.content
       break
+    case 'partial':
+      // 撞步数上限：产物已经在 artifact 事件里推过了，这里只补"没跑完"的说明。
+      // 与 error 分开渲染：网关报错是失败，任务太长撞预算只是未完成
+      resetTokenBuffer()
+      target.streamingCode = undefined
+      settleReasoning(target)
+      target.content = event.content
+      target.partial = {
+        reason: event.reason,
+        executions: event.executions,
+        files: event.files,
+      }
+      target.hint = event.hint
+      break
     case 'error':
       resetTokenBuffer()
       target.streamingCode = undefined
@@ -349,6 +536,8 @@ async function send(): Promise<void> {
     assistant.pending = false
     busy.value = false
     stopTimer()
+    // 首轮结束后标题才定下来，刷新列表让侧栏显示真实标题
+    void refreshSessions()
     void scrollToBottom()
   }
 }
@@ -387,27 +576,26 @@ watch(
 onBeforeUnmount(() => {
   stopTimer()
   observer?.disconnect()
-  const current = session.value
-  if (current) {
-    void fetch(`/api/sessions/${current.id}`, { method: 'DELETE', keepalive: true }).catch(() => {})
-  }
+  // 关标签页不再删会话：历史要留着，容器租约会由池的空闲回收处理
 })
 </script>
 
 <template>
   <div class="app">
     <Sidebar
-      :files="files"
+      :sessions="sidebarSessions"
+      :current-id="session?.id ?? ''"
       :busy="busy"
       :disabled="!ready"
-      @upload="onUpload"
       @new-session="onNewSession"
+      @select="onSelectSession"
+      @delete="onDeleteSession"
     />
 
     <div class="main">
       <header class="topbar">
         <span class="status-dot" :class="{ off: !ready }"></span>
-        <span class="topbar-title">数据分析</span>
+        <span class="topbar-title" :title="currentTitle">{{ currentTitle }}</span>
         <span class="chip">{{ booting ? '连接中…' : session?.model ?? '未连接' }}</span>
         <span class="topbar-spacer"></span>
         <span v-if="session" class="chip" :title="session.id">{{ session.id }}</span>
@@ -417,13 +605,12 @@ onBeforeUnmount(() => {
         <span>无法连接后端：{{ bootError }}</span>
         <button class="btn" @click="bootstrap">重试</button>
       </div>
-      <div v-if="fileError" class="banner">{{ fileError }}</div>
 
       <div ref="scroller" class="messages" @scroll.passive="onScroll">
         <div v-if="!messages.length" ref="content" class="empty">
           <div class="empty-mark">∑</div>
           <h2>把数据交给沙箱，让模型算给你看</h2>
-          <p>上传 Excel / CSV / JSON，用自然语言提问；每个数字都能追到一段可复现的代码。</p>
+          <p>在下方输入框上传 Excel / CSV / JSON，用自然语言提问；每个数字都能追到一段可复现的代码。</p>
           <div class="suggestions">
             <button v-for="text in SUGGESTIONS" :key="text" class="suggestion" @click="useSuggestion(text)">
               {{ text }}
@@ -437,7 +624,51 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="composer">
-        <div class="composer-inner">
+        <div v-if="fileError" class="error-box composer-error">{{ fileError }}</div>
+        <div
+          class="composer-inner"
+          :class="{ dragging }"
+          @dragover="onDragOver"
+          @dragleave="onDragLeave"
+          @drop.prevent="onDrop"
+        >
+          <!-- 附件行：文件清单跟着这次提问走，不再占侧栏 -->
+          <div v-if="files.length" class="attach-row">
+            <div v-for="file in files" :key="file.name" class="attach-chip">
+              <svg
+                class="attach-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+                <path d="M14 3v5h5" />
+              </svg>
+              <span class="attach-name" :title="file.name">{{ file.name }}</span>
+              <span class="attach-size">{{ file.size_human }}</span>
+              <button
+                class="attach-remove"
+                type="button"
+                title="移除"
+                :disabled="busy || !ready || removing === file.name"
+                @click="onRemoveFile(file.name)"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+          <input
+            ref="attachInput"
+            type="file"
+            hidden
+            multiple
+            accept=".csv,.tsv,.xlsx,.xls,.json,.jsonl,.parquet"
+            @change="onAttachChange"
+          />
           <textarea
             ref="composer"
             v-model="input"
@@ -448,7 +679,32 @@ onBeforeUnmount(() => {
             @keydown.enter.exact.prevent="send"
           ></textarea>
           <div class="composer-actions">
-            <span class="composer-hint">Enter 发送 · Shift + Enter 换行</span>
+            <button
+              class="icon-btn"
+              type="button"
+              title="上传数据文件（Excel / CSV / JSON / Parquet）"
+              aria-label="上传数据文件"
+              :disabled="!ready"
+              @click="pickFile"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.7"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path
+                  d="M21.4 11.05 12.25 20.2a5.5 5.5 0 0 1-7.78-7.78l9.19-9.19a3.67 3.67 0 1 1 5.19 5.19l-9.2 9.19a1.83 1.83 0 1 1-2.59-2.59l8.49-8.48"
+                />
+              </svg>
+            </button>
+            <span class="composer-hint">
+              <template v-if="!files.length">支持 Excel / CSV / JSON / Parquet · </template>Enter 发送 · Shift + Enter
+              换行
+            </span>
             <span v-if="busy" class="timer">{{ elapsed.toFixed(1) }}s</span>
             <button class="btn btn-primary" :disabled="!canSend" @click="send">
               {{ busy ? '分析中…' : '发送' }}
