@@ -412,6 +412,9 @@ sandbox-agent-web --port 8000      # 启动时自动建表（pg_setup_on_start�
 "读原件"入口，能读到的只有本会话 `workspace/<sid>/artifacts/` 下的产物。  
 但 `data/` 里混着所有用户的原始文件，磁盘层面并非按租户隔离——见 §12 已知限制。
 
+**HTTP 层可选登录**（`SANDBOX_AGENT_AUTH_ENABLED=1`，§13.5 / ADR-024）：`/api/*` 全部要求  
+有效 cookie，会话按 `owner` 过滤，访问别人的会话返回 404；关闭时行为与加登录之前一致。
+
 ---
 
 ## 7. 异常处理与结果回显
@@ -615,7 +618,7 @@ python scripts/sync_workbuddy_skill.py --check    # 只报告差异（返回码 
 ## 12. 已知限制
 
 - **单进程单池**：池是进程内资源，`uvicorn --workers > 1` 会让容量乘上进程数；横向扩展需要会话粘性路由与共享会话存储。
-- **无鉴权**：`/api/sessions/{id}/...` 只校验 id 是否存在，session_id 是时间戳 + 4 位随机，可枚举。上线前必须加登录与归属校验，否则拿到 id 就能读别人的产物。
+- **登录默认关闭**：`SANDBOX_AGENT_AUTH_ENABLED=1` 才有账号体系与会话隔离（ADR-024）；关闭时 `/api/sessions/{id}/...` 只校验 id 是否存在，session_id 可枚举，上线前必须加登录与归属校验。开启后也没有登录限速与单次令牌吊销，公网部署需在反代层补。
 - **宿主 `data/` 不按租户隔离**：上传件按"文件名 + 哈希"去重后混放在共享目录，API 不暴露读取入口，但同机其他进程可读。多租户部署应改为 `data/<user_id>/` 或对象存储 + 签名 URL。
 - **容器可写层**：默认一次性容器规避了这一点；若开启 `POOL_REUSE_CONTAINERS=1`，`/tmp` 与 venv 等位置只能靠重启 + 清理，无法证明绝对干净。
 - **历史裁剪不摘要**：超长对话直接丢早期轮次，不做 LLM 摘要（沙箱状态还在，可重算）。
@@ -649,12 +652,17 @@ uv run sandbox-agent-web --cleanup
 | 流式输出  | `streaming=True`：答案逐 token 追加；工具参数以"生成代码"块边生成边显示（实测首个代码片段比首个答案 token 早 2.7s）        |
 | 产物    | `GET /artifacts/{name}` 直接服务本机文件，前端内联预览图片 + 下载                                      |
 | 关闭标签页 | 只断开 SSE：会话与历史留在磁盘上，容器租约交给池的空闲回收                                          |
+| 登录    | 可选（`AUTH_ENABLED=1`）：pbkdf2 加盐密码 + HMAC 签名 cookie，自助注册；会话按 `owner` 隔离，访问别人的会话 404（ADR-024） |
 
 接口一览：
 
 | 方法     | 路径                                    | 说明              |
 | ------ | ------------------------------------- | --------------- |
-| GET    | `/api/health`                         | 模型、密钥、会话数       |
+| GET    | `/api/health`                         | 模型、密钥、会话数（免登录）       |
+| POST   | `/api/auth/register`                  | 注册（`auth_allow_registration=1` 时开放） |
+| POST   | `/api/auth/login`                     | 登录：`Set-Cookie`（HttpOnly + SameSite=Lax） |
+| POST   | `/api/auth/logout`                    | 登出（幂等）             |
+| GET    | `/api/auth/me`                        | 登录状态：前端据此渲染登录页或主界面 |
 | POST   | `/api/sessions`                       | 新建会话（启动容器，约 2s） |
 | GET    | `/api/sessions`                       | 会话列表（落盘 + 内存，按最近活动倒序） |
 | POST   | `/api/sessions/{id}/open`             | 打开历史会话：恢复上下文与文件清单 |
@@ -687,10 +695,11 @@ uv run sandbox-agent-web --cleanup
 ```
 web/src/
 ├── App.vue              # 布局、会话状态、SSE 事件归并、滚动跟随；上传入口与文件 chip 在输入框内
-├── api.ts               # 类型化请求 + SSE 解析
+├── api.ts               # 类型化请求 + SSE 解析 + 带状态码的 ApiError（401 切回登录页）
 ├── types.ts             # 与后端事件一一对应的类型
 ├── components/
-│   ├── Sidebar.vue      # 品牌、新建会话、会话列表（切换 / 行内二次确认删除）、运行约束说明
+│   ├── Sidebar.vue      # 品牌、新建会话、会话列表（切换 / 行内二次确认删除）、当前用户与退出
+│   ├── LoginView.vue    # 登录/注册卡片（没有路由库，App.vue 顶层 v-if 切换）
 │   ├── ChatMessage.vue  # Markdown、工具时间线、错误提示
 │   └── ArtifactCard.vue # 图表预览与下载
 └── styles.css           # 设计变量与组件样式（无 UI 框架依赖）
@@ -728,6 +737,27 @@ web/src/
 - 文件按 **5 MB × 3 份**轮转，长期挂着不会写满磁盘；`--log-file ""` 可关闭。
 - 另开一个窗口跟踪：`Get-Content workspace\agent.log -Wait`（等价 `tail -f`）。
 - `--log-level debug` 会把 LangChain 内部日志也放出来排查模型问题；默认把 httpx/docker/langchain 的 INFO 压到 WARNING。
+
+### 13.5 登录与多用户（ADR-024）
+
+默认关闭；打开后 `/api/*` 全部需要登录，会话、上传文件与产物按用户隔离：
+
+```bash
+echo 'SANDBOX_AGENT_AUTH_ENABLED=1' >> .env
+# 可选：固定签名密钥；不配则自动生成并写入 workspace/.auth_secret（重启不掉登录态）
+# echo 'SANDBOX_AGENT_AUTH_SECRET=...' >> .env
+uv run sandbox-agent-web
+```
+
+- **首次使用**：登录页切到「注册」，注册成功直接登录；`auth_allow_registration=0` 可关闭注册。
+- **账号存储**：`pg_enabled=1` 存 PG `users` 表，否则 `workspace/.users.json`。
+  密码是加盐 pbkdf2（20 万次），不存明文。
+- **隔离口径**：会话列表只返回自己的 + 无主老会话（启用登录前创建的）；直接访问别人的
+  session_id 一律 404。宿主 `data/` 暂存目录仍是共享磁盘层（§12）。
+- **登录态**：HttpOnly + SameSite=Lax cookie，默认 7 天（`auth_token_ttl_hours`）；
+  HTTPS 反代下开 `auth_cookie_secure=1`。无状态令牌无法单独吊销，换 secret 等于全员下线。
+- **公网部署**：务必关闭注册或加网络白名单——本服务会执行模型写的代码，开放注册等于开放算力。
+  另需在反代层补登录限速（应用内没有）。
 
 ---
 

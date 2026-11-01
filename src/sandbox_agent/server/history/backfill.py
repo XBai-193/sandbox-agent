@@ -65,6 +65,8 @@ def plan_session(directory: Path) -> dict[str, Any] | None:
         "turns": turns,
         "uploads": list(state.get("files") or []),
         "trace": _trace_records(directory),
+        # 归属跟着会话走；老 state.json 没有 owner 就是 None（无主，见 ADR-024）
+        "owner": str(state.get("owner") or "") or None,
     }
 
 
@@ -72,7 +74,7 @@ def apply_plan(store_: PgHistoryStore, plan: dict[str, Any], *, force: bool) -> 
     session_id = plan["id"]
     if force:
         store_.delete_session(session_id)
-    store_.create_session(session_id)
+    store_.create_session(session_id, owner=plan.get("owner"))
     uploads = plan["uploads"]
     turns: list[list[BaseMessage]] = plan["turns"]
     for index, turn in enumerate(turns):

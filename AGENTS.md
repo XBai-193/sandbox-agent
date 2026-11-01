@@ -20,6 +20,7 @@
 | 改轨迹字段 | `src/sandbox_agent/runner.py` 的 `record_turn`，ADR-016 |
 | 改会话列表 / 历史落盘 | `src/sandbox_agent/server/store.py`，ADR-022 |
 | 改历史存储后端 / 上下文 | `src/sandbox_agent/server/history/`，先读 ADR-023 |
+| 改登录 / 用户 / 会话归属 | `src/sandbox_agent/server/auth.py`，先读 ADR-024 |
 | 查历史决策 | `docs/adr.md` |
 
 ## 硬约束（违反会静默坏掉）
@@ -40,9 +41,9 @@
 
 ```bash
 uv run ruff check .                                # 风格与导入
-uv run pytest -q -m "not sandbox and not pg"       # 367 个，约 18 秒，无外部依赖
+uv run pytest -q -m "not sandbox and not pg"       # 384 个，约 18 秒，无外部依赖
 uv run pytest -q -m sandbox                        # 13 个，需要 Docker 与已构建镜像
-uv run pytest -q -m pg                             # 15 个，需要 PostgreSQL（见下）
+uv run pytest -q -m pg                             # 19 个，需要 PostgreSQL（见下）
 ```
 
 pg 用例要 `SANDBOX_AGENT_TEST_PG_DSN`，不设会自动 skip；**库名必须含 `test`**

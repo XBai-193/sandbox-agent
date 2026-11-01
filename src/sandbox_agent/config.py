@@ -249,6 +249,36 @@ class Settings(BaseSettings):
         description="Web 模式注册的会话数上限；池化后会话不占容器，满则返回 429",
     )
 
+    # ---------- 登录（Web，ADR-024）----------
+    auth_enabled: bool = Field(
+        default=False,
+        description=(
+            "启用 Web 登录（多用户账号 + 会话隔离）。默认关闭，与 pg_enabled 同一套约定："
+            "不改变现有单机用法与 CI；账号存 PG users 表（pg_enabled 时）或 workspace/.users.json"
+        ),
+    )
+    auth_secret: SecretStr | None = Field(
+        default=None,
+        description=(
+            "令牌签名密钥。留空则自动生成并写入 workspace/.auth_secret；"
+            "换掉它等于让所有浏览器的登录态失效"
+        ),
+    )
+    auth_token_ttl_hours: int = Field(
+        default=168, ge=1, le=2160, description="登录态有效期（小时），默认 7 天"
+    )
+    auth_allow_registration: bool = Field(
+        default=True,
+        description=(
+            "是否允许自助注册。实例暴露到公网时应置 0——本服务会执行模型写的代码，"
+            "开放注册等于向任何人开放算力"
+        ),
+    )
+    auth_cookie_secure: bool = Field(
+        default=False,
+        description="cookie 是否带 Secure 标记；走 HTTPS 反代时置 1（本地 http 下置 1 会让登录失效）",
+    )
+
     # ---------- 路径 ----------
     data_dir: Path = Field(default=Path("data"), description="上传文件在本机的暂存目录")
     workspace_dir: Path = Field(default=Path("workspace"), description="产物与轨迹输出目录")

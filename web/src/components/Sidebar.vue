@@ -8,12 +8,15 @@ defineProps<{
   currentId: string
   busy: boolean
   disabled: boolean
+  /** 登录用户名；登录未启用时为 null，不渲染用户行（ADR-024） */
+  username: string | null
 }>()
 
 const emit = defineEmits<{
   'new-session': []
   select: [id: string]
   delete: [id: string]
+  logout: []
 }>()
 
 /** 二次确认不用 window.confirm：原生弹窗在深色界面里割裂，也会被部分宿主拦掉 */
@@ -100,6 +103,11 @@ function confirmDelete(): void {
         </template>
       </div>
       <div v-if="!sessions.length" class="session-empty">还没有会话，先问一句试试。</div>
+    </div>
+
+    <div v-if="username" class="user-row">
+      <span class="user-name" :title="username">{{ username }}</span>
+      <button type="button" class="link-muted" @click="emit('logout')">退出</button>
     </div>
 
     <div class="facts">

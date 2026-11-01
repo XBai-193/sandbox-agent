@@ -1,11 +1,23 @@
 import type {
   ArtifactItem,
+  AuthState,
   FileItem,
   SessionInfo,
   SessionSummary,
   StreamEvent,
   TranscriptMessage,
 } from './types'
+
+/** 带 HTTP 状态码的错误：401 要切回登录页，不能只当普通业务错误展示（ADR-024） */
+export class ApiError extends Error {
+  readonly status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init)
@@ -18,9 +30,34 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       /* 保留原始文本 */
     }
-    throw new Error(message || `请求失败（${response.status}）`)
+    throw new ApiError(message || `请求失败（${response.status}）`, response.status)
   }
   return (await response.json()) as T
+}
+
+/** 登录状态：启动时先问这个，决定渲染登录页还是主界面 */
+export function getAuthState(): Promise<AuthState> {
+  return request<AuthState>('/api/auth/me')
+}
+
+export function login(username: string, password: string): Promise<{ username: string }> {
+  return request('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  })
+}
+
+export function register(username: string, password: string): Promise<{ ok: boolean; username: string }> {
+  return request('/api/auth/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  })
+}
+
+export function logout(): Promise<{ ok: boolean }> {
+  return request('/api/auth/logout', { method: 'POST' })
 }
 
 export function createSession(): Promise<SessionInfo> {
@@ -102,7 +139,7 @@ export async function sendMessage(
     } catch {
       /* 保留原始文本 */
     }
-    throw new Error(message || `请求失败（${response.status}）`)
+    throw new ApiError(message || `请求失败（${response.status}）`, response.status)
   }
 
   const reader = response.body.getReader()

@@ -370,6 +370,41 @@ matplotlib 保留给箱线图、热力图、多子图、3D 等 ECharts 表达力
 SKILL.md 正文**——正文只在命中后才被读取，不占每轮上下文，也不会诱导模型逐条比对。
 `tests/test_skills.py::test_skill_description_stays_routing_sized` 守住这条。
 
+### 追加（2026-11-01）：`create_deep_agent` 复核——论据更新，决策不变
+
+用锁定的 deepagents 0.7.30 源码（`graph.py`、`middleware/subagents.py`）复核上文对 `create_deep_agent`
+的否决理由：宿主读写一条已过时、SubAgent 一条可以更硬、9999 一条软化、Summarization 一条仍成立。
+**决策不变**——`create_deep_agent` 只是 `create_agent` 外面加一组默认中间件，价值就是这组默认意见，
+而本 ADR 恰好逐条否决这些意见；想要的部件（`SkillsMiddleware`）已提取在用，其余部件可单件引入。
+
+**论据更正**：「FilesystemMiddleware 按 backend 直接读写宿主文件」已过时——0.7.30 默认
+`backend=StateBackend()`（虚拟态，不落宿主盘）。换成三条仍然成立的硬论据：
+
+- **工具面纯叠加、不可剔除**：`tools=` 只增不减，内置文件六件（`ls`、`read_file`、`write_file`、
+  `edit_file`、`glob`、`grep`）加 `execute`、`task` 直接叠在本项目 5-8 个工具上；`FilesystemMiddleware`
+  是受保护脚手架（profile 剔除抛 `ValueError`），只能传自定义实例清空工具集——等于与框架对抗。
+- **`read_file` 同名冲突**：本项目技能工具 `read_file`（宿主 `/skills/` 白名单）与内置版本同名不同义，
+  OpenAI 接口要求函数名唯一；即便网关放行，系统提示教的渐进披露路径也会被内置版本劫持。
+- **`execute` = 容器内任意 shell**：sandbox backend 的 ls/grep/read 全由 `execute()` 派生，
+  绕过 `policy.py` 只审 `run_python` 的面，违背 ADR-003 的工具面最小化。
+
+**新增最硬论据**：子代理（`task`）的结果只以**最终一条 ToolMessage** 回到父线程，中间工具输出留在
+子代理自己的 thread 里——`verify.py` 证据池与 `record_turn` 轨迹对子代理内部全部失明，直接凿穿
+「值由代码算出、模型只起名字」这条硬约束。数字溯源与轨迹扩展到嵌套图之前，子代理不可引入。
+
+**论据软化**：`recursion_limit=9999` 可被运行时 config 覆盖（runner 每轮已传 `max_steps`），
+降级为"陷阱默认"。**事实更正**：planning/todo 已不在 0.7.30 默认栈里——`TodoListMiddleware`
+属 langchain 本身，普通 `create_agent` 一样可单件引入。
+
+**单件引入路径**（真实需求出现时的重评触发条件，都不需要换入口）：
+
+| 需求 | 单件方案 | 前置条件 |
+| --- | --- | --- |
+| 工具调用参数偶发畸形 | deepagents `PatchToolCallsMiddleware` | 无 |
+| PG 长线程 checkpoint 增长 | `DeepAgentState`（DeltaChannel，O(N²)→O(N)） | 存量 thread 回放兼容性 spike |
+| 长会话模型失去早期上下文 | langchain `SummarizationMiddleware` | 修订 ADR-007，与按轮裁剪定分工 |
+| 重活不污染主上下文 | deepagents `SubAgentMiddleware` | 证据池与轨迹先支持嵌套图 |
+
 ---
 
 ## ADR-016 轨迹记到「可回放」：代码正文 + stdout 尾部 + 每轮问答
@@ -811,3 +846,67 @@ emit("total", total)        # 宿主收到 @@EMIT@@ total<TAB>2815766
 - 双 thread（归档 + 上下文）：双写 + 双裁剪 + 双删除，分叉风险大于收益；
 - 用 `langchain-postgres` 的 `PostgresChatMessageHistory` 自己拼历史：退回手工路径，
   等于放弃 checkpointer 的全部好处。
+
+---
+
+## ADR-024 Web 登录：自研 HMAC 令牌 + 会话归属，默认关闭
+
+**背景**：`/api/sessions/{id}/...` 之前只校验 id 是否存在，session_id 是时间戳 + 4 位随机，
+可枚举；`GET /api/sessions` 会把全部会话列给任何调用者。README §12 一直把"无鉴权"列为已知
+限制。现在 Web 端要能给小团队用：每人登录、只看自己的会话与文件。
+
+**决策**：
+
+1. **多用户账号 + 会话归属**：`sessions` 加 `owner`（`state.json` 与 PG 同名字段）。
+   归属只在创建时写一次（`append_state` 每次整份重建 payload，必须把 `previous.owner`
+   带回，否则首次 persist 就静默抹成无主）。`GET /api/sessions` 按归属过滤；
+   `/api/sessions/{id}/...` 在 `ensure_owner()` 里校验，别人的会话返回 **404 而不是 403**
+   （不泄露存在性）。
+2. **无主老会话（owner=NULL）对所有登录用户可见**：启用登录之前的数据不迁移、不认领，
+   保持"原来谁都能看"的语义。
+3. **默认关闭**（`SANDBOX_AGENT_AUTH_ENABLED=1` 开启），与 `pg_enabled` 同一套约定：
+   现有单机用法与 CI 零变化。`tests/conftest.py` 显式钉住 `auth_enabled=False`，
+   防止仓库 `.env` 打开后整个接口测试集集体 401（与 `pg_enabled` 是同一类坑）。
+4. **认证在 HTTP middleware 层**（`create_app` 内 `@app.middleware("http")`，仅启用时注册）：
+   `/api/*` 非白名单路径没有有效 cookie 一律 401；白名单 = `/api/health` + `/api/auth/*`；
+   非 `/api/*`（SPA 外壳、静态资源）必须公开，否则未登录用户连登录页都加载不出来。
+   `/api/docs`、`/api/openapi.json` 不在白名单，登录后才可见。
+5. **密码**：stdlib `hashlib.pbkdf2_hmac("sha256", …, 200_000)`，存储格式自描述迭代次数
+   （`pbkdf2_sha256$迭代$盐$哈希`），以后提高次数不作废旧账号；`hmac.compare_digest` 比较。
+   登录时用户名不存在也跑一次等价哈希（`dummy_hash()`），避免用响应耗时探测账号存在性。
+6. **令牌**：无状态 HMAC-SHA256 签名（载荷只有用户名 + 绝对过期时间），HttpOnly cookie
+   `sbx_agent_auth`，`SameSite=Lax`，默认 7 天（`auth_token_ttl_hours`）。同源 SPA + Lax
+   意味着跨站 POST 不带 cookie，等价于免费的 CSRF 防护；`auth_cookie_secure=1` 供 HTTPS
+   反代使用。secret 优先取 `SANDBOX_AGENT_AUTH_SECRET`，否则生成并固化到
+   `workspace/.auth_secret`（不落盘的话每次重启都踢所有人下线）。
+7. **账号存储跟随后端**：`pg_enabled` 时存 `users` 表（与历史共用连接池），否则存
+   `workspace/.users.json`（点文件不匹配会话目录正则；注册读改写加 `threading.Lock`，
+   临时文件 + 原子改名）。`auth_allow_registration=0` 可关闭自助注册。
+8. **自助注册**：登录页带注册表单，注册成功直接登录。前端没有路由库，登录页用
+   `App.vue` 顶层 `v-if` 切换，`api.ts` 的 `ApiError.status === 401` 触发切回登录页。
+
+**代价与风险（明确承认）**：
+
+- 无状态令牌**无法单独吊销**某次登录：只能等过期（默认 7 天）或换 secret 全员下线；
+  内部工具可接受，面向公网应改成服务端会话表 + 吊销接口。
+- **无登录限速**：暴力破解只能靠公网侧的 WAF/反代限流。
+- `/api/health` 公开：暴露模型名与容器池规模（不含数据与密钥），监控需要它。
+- 开放注册 + 会执行模型代码 = **向任何人开放算力**：公网部署需 `auth_allow_registration=0`
+  或网络层白名单。
+- 会话归属只隔离 API 与存储行；宿主 `data/` 暂存目录仍是共享磁盘层（README §12 不变）。
+- PG 老库升级依赖 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS owner`——`CREATE TABLE
+  IF NOT EXISTS` 不会给已存在的表加列；`pg_setup_on_start=0` 的部署要由 DBA 一并预建
+  `users` 表。
+
+**否决**：
+
+- 引入 `passlib` / `pyjwt`：依赖表刻意冻结（供应链风险，README §6），pbkdf2 + hmac 都是
+  stdlib，够用且没有升级面。
+- 服务端会话表（token → 内存/PG）：能吊销，但多一份状态与清理逻辑；默认路径不值得。
+- 403 + 友好提示：会泄露"这个 id 存在但属于别人"，枚举成本更低。
+- 让老会话认领给第一个用户：语义不确定（谁算"原来那个用户"），不如统一无主共享。
+- 把登录做成 CLI 的一部分：CLI 本来就在本机、持有同样的文件权限，加登录只增加摩擦。
+
+**验证**：`tests/test_auth.py`（哈希/令牌/文件账号）、`tests/test_server_auth.py`
+（TestClient：门禁、注册/登录/登出、双客户端会话隔离、middleware 下的 SSE）、
+`tests/test_pg_auth.py`（`-m pg`：users 表、owner 往返与列表过滤、含 ALTER 的 schema 幂等）。

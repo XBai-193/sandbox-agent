@@ -107,11 +107,15 @@ def window_messages(directory: Path, turns: int) -> list[BaseMessage]:
     return trim_turns(history_of(preview_state(directory)), turns, is_boundary=is_real_turn_start)
 
 
-def list_records(workspace_dir: Path, live_ids: set[str]) -> list[dict[str, Any]]:
+def list_records(
+    workspace_dir: Path, live_ids: set[str], owner: str | None = None
+) -> list[dict[str, Any]]:
     """列出所有可恢复的会话，按最近活动倒序。
 
     一次都没提问过的会话不进列表（前端会把"当前这一条空会话"自己补上），
     否则每点一次「新建会话」都会在历史里留一条无标题记录。
+
+    ``owner`` 为 None 时不过滤（登录未启用）；给定用户名时只留自己的与无主老会话。
     """
     records: list[dict[str, Any]] = []
     if not workspace_dir.is_dir():
@@ -122,6 +126,9 @@ def list_records(workspace_dir: Path, live_ids: set[str]) -> list[dict[str, Any]
         state = preview_state(directory)
         turns = int(state.get("turns") or 0)
         if turns <= 0:
+            continue
+        session_owner = str(state.get("owner") or "") or None
+        if owner is not None and session_owner not in (None, owner):
             continue
         records.append(
             {
@@ -147,12 +154,15 @@ def write_state(
     turn_seq: int | None = None,
     files: list[dict[str, Any]] | None = None,
     messages: list[dict[str, Any]] | None = None,
+    owner: str | None = None,
 ) -> None:
     """整份覆写 state.json（先写临时文件再改名，进程被杀不会留下半截 JSON）。
 
     ``turns`` 是给界面看的"问过几次"，``turn_seq`` 是轨迹用的自增序号。两者口径不同：
     ``turn_seq`` 连重试一起数，``turns`` 只数用户提问——**失败轮也算问过一次**
     （否则撞上限/网关报错的那一轮在左侧栏直接消失，用户点不回去）。
+
+    ``owner`` 是创建者用户名；None = 无主（登录未启用时创建的，或老会话）。
     """
     payload = {
         "id": directory.name,
@@ -163,6 +173,7 @@ def write_state(
         "messages": messages or [],
         "created_at": created_at_of(directory),
         "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "owner": owner,
     }
     directory.mkdir(parents=True, exist_ok=True)
     # 临时文件名带线程号：列表接口与一轮结束可能同时写，撞名会写出半截 JSON
@@ -223,6 +234,9 @@ def append_state(
         turn_seq=int(previous.get("turn_seq") or 0) if turn_seq is None else turn_seq,
         files=previous.get("files") if files is None else files,
         messages=dump_history(messages),
+        # 归属只在创建时写一次，但 write_state 是整份重建 payload——不把 previous 里的
+        # owner 带回，首次 persist 就会把归属静默抹成无主（老会话保持 None，语义正确）
+        owner=str(previous.get("owner") or "") or None,
     )
 
 

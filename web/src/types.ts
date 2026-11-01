@@ -1,3 +1,11 @@
+/** 登录状态（GET /api/auth/me）：enabled=false 时前端完全不显示登录入口 */
+export interface AuthState {
+  enabled: boolean
+  username: string | null
+  /** 是否开放自助注册：false 时登录页隐藏注册表单 */
+  register_open: boolean
+}
+
 export interface SessionInfo {
   id: string
   model: string

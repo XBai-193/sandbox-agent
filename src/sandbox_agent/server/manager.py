@@ -39,6 +39,8 @@ class WebSession:
     id: str
     session: Session
     agent: Any
+    # 创建者用户名；None = 登录未启用或启用前创建的老会话（ADR-024）
+    owner: str | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     last_active: float = field(default_factory=time.time)
 
@@ -90,7 +92,7 @@ class SessionManager:
     def _make_tracer(self, session_id: str) -> Any:
         return self._tracer_factory(session_id) if self._tracer_factory is not None else None
 
-    def create(self) -> WebSession:
+    def create(self, owner: str | None = None) -> WebSession:
         """只登记会话，不建容器。
 
         存储与建 Session 都在**全局锁外**完成：PG 慢或超时不该把注册表锁住，
@@ -99,8 +101,8 @@ class SessionManager:
         if self.count >= self._max:
             self.release_idle_leases(force=True)
         session_id = new_session_id()
-        # 先有会话行，轨迹事件的外键才成立（PG 后端）；文件后端只是建目录
-        self._store.create_session(session_id)
+        # 先有会话行，轨迹事件的外键才成立（PG 后端）；文件后端只是建目录 + 记归属
+        self._store.create_session(session_id, owner)
         started = time.perf_counter()
         session = Session.create(
             self._settings, session_id, pool=self._pool, tracer=self._make_tracer(session_id)
@@ -109,6 +111,7 @@ class SessionManager:
             id=session.session_id,
             session=session,
             agent=self._agent_factory(session),
+            owner=owner,
         )
         with self._lock:
             if len(self._sessions) >= self._max:
@@ -134,12 +137,28 @@ class SessionManager:
         web_session.touch()
         return web_session
 
+    def owner_of(self, session_id: str) -> str | None:
+        """会话归属：先看内存（刚建的会话可能还没落盘），再看存储；找不到返回 None。
+
+        返回 None 有两种含义——"会话不存在"与"无主老会话"；调用方按"放行后由
+        各端点自己的 404 兜底"处理，与 ADR-024 的语义一致。
+        """
+        with self._lock:
+            web_session = self._sessions.get(session_id)
+        if web_session is not None:
+            return web_session.owner
+        row = self._store.get_session(session_id)
+        return row.owner if row is not None else None
+
     # ------------------------------------------------------------------ 历史会话
-    def list_sessions(self) -> list[dict[str, Any]]:
-        """落盘会话 + 内存中的实时状态：重启后列表还在，正开着的会标 live。"""
+    def list_sessions(self, owner: str | None = None) -> list[dict[str, Any]]:
+        """落盘会话 + 内存中的实时状态：重启后列表还在，正开着的会标 live。
+
+        ``owner`` 为 None 时不过滤（登录未启用）；否则只列自己的与无主老会话。
+        """
         with self._lock:
             live = set(self._sessions)
-        return self._store.list_sessions(live)
+        return self._store.list_sessions(live, owner)
 
     def transcript(self, session_id: str) -> Transcript | None:
         return self._store.transcript(session_id)
@@ -180,6 +199,7 @@ class SessionManager:
                 id=session_id,
                 session=session,
                 agent=self._agent_factory(session),
+                owner=row.owner,
             )
             self._sessions[session_id] = web_session
         logger.info(

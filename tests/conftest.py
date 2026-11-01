@@ -19,6 +19,9 @@ def settings(tmp_path: Path) -> Settings:
         pg_enabled=False,
         pg_dsn=None,
         trace_backend="file",
+        # 登录同理：.env 一旦开了 SANDBOX_AGENT_AUTH_ENABLED，全部接口用例会集体 401。
+        # 需要登录的用例在自己的 fixture 里显式打开（tests/test_server_auth.py）
+        auth_enabled=False,
         model="openai:test-model",
         model_api_key="sk-test",
         # 测试用小池：不预热、容量 2，避免每个用例都拉起 12 个容器

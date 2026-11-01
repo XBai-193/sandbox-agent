@@ -2,20 +2,25 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 
 import {
+  ApiError,
   createSession,
   deleteFile,
   deleteSession,
+  getAuthState,
   listFiles,
   listSessions,
   loadTranscript,
+  logout,
   openSession,
   sendMessage,
   uploadFile,
 } from './api'
 import ChatMessage from './components/ChatMessage.vue'
+import LoginView from './components/LoginView.vue'
 import Sidebar from './components/Sidebar.vue'
 import type {
   ArtifactItem,
+  AuthState,
   ChatMessage as ChatMessageType,
   FileItem,
   ReasoningBlock,
@@ -40,6 +45,9 @@ const bootError = ref('')
 const fileError = ref('')
 const input = ref('')
 const elapsed = ref(0)
+// 登录状态：禁用时全程不出现登录页，行为与加登录之前完全一致
+const auth = ref<AuthState>({ enabled: false, username: null, register_open: false })
+const showLogin = ref(false)
 const scroller = ref<HTMLElement | null>(null)
 const content = ref<HTMLElement | null>(null)
 const composer = ref<HTMLTextAreaElement | null>(null)
@@ -159,6 +167,17 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** 401 = 未登录/登录态过期：切回登录页，而不是当业务错误展示。返回是否已处理。 */
+function guardAuth(error: unknown): boolean {
+  if (error instanceof ApiError && error.status === 401) {
+    showLogin.value = true
+    busy.value = false
+    stopTimer()
+    return true
+  }
+  return false
+}
+
 async function scrollToBottom(): Promise<void> {
   await nextTick()
   const element = scroller.value
@@ -188,19 +207,54 @@ async function bootstrap(): Promise<void> {
   booting.value = true
   bootError.value = ''
   try {
+    const state = await getAuthState()
+    auth.value = state
+    if (state.enabled && !state.username) {
+      // 登录启用且没有有效 cookie：停在登录页，不发任何会话请求
+      showLogin.value = true
+      return
+    }
+    showLogin.value = false
     await refreshSessions()
     // 接着上次：有历史就进最近一个，省得每刷一次页面就多一个空会话
     const latest = sessions.value[0]
     if (latest) await activate(latest.id)
     else await startNewSession()
   } catch (error) {
+    if (guardAuth(error)) return
     bootError.value = messageOf(error)
   } finally {
     booting.value = false
-    await nextTick()
-    composer.value?.focus()
+    if (!showLogin.value) {
+      await nextTick()
+      composer.value?.focus()
+    }
   }
-  await scrollToBottom()
+  if (!showLogin.value) await scrollToBottom()
+}
+
+/** 登录成功后重走一遍启动流程：拉会话列表、恢复最近一个会话 */
+async function onLoggedIn(username: string): Promise<void> {
+  auth.value = { ...auth.value, username }
+  showLogin.value = false
+  bootError.value = ''
+  await bootstrap()
+}
+
+async function onLogout(): Promise<void> {
+  try {
+    await logout()
+  } catch {
+    // 网络失败也继续本地登出：cookie 过期后服务端本来就认不出，界面不该卡着
+  }
+  auth.value = { ...auth.value, username: null }
+  session.value = null
+  sessions.value = []
+  messages.value = []
+  files.value = []
+  fileError.value = ''
+  bootError.value = ''
+  showLogin.value = true
 }
 
 async function refreshSessions(): Promise<void> {
@@ -268,6 +322,7 @@ async function onSelectSession(id: string): Promise<void> {
   try {
     await activate(id)
   } catch (error) {
+    if (guardAuth(error)) return
     fileError.value = messageOf(error)
     return
   }
@@ -279,6 +334,7 @@ async function onDeleteSession(id: string): Promise<void> {
   try {
     await deleteSession(id)
   } catch (error) {
+    if (guardAuth(error)) return
     fileError.value = messageOf(error)
     return
   }
@@ -308,6 +364,7 @@ async function onUpload(list: File[]): Promise<void> {
       const item = await uploadFile(session.value.id, file)
       if (!files.value.some((existing) => existing.name === item.name)) files.value.push(item)
     } catch (error) {
+      if (guardAuth(error)) return
       fileError.value = `${file.name}：${messageOf(error)}`
     }
   }
@@ -351,6 +408,7 @@ async function onRemoveFile(name: string): Promise<void> {
     await deleteFile(session.value.id, name)
     files.value = files.value.filter((item) => item.name !== name)
   } catch (error) {
+    if (guardAuth(error)) return
     fileError.value = `${name}：${messageOf(error)}`
   } finally {
     removing.value = ''
@@ -364,7 +422,11 @@ async function onNewSession(): Promise<void> {
     composer.value?.focus()
     return
   }
-  await startNewSession()
+  try {
+    await startNewSession()
+  } catch (error) {
+    if (!guardAuth(error)) fileError.value = messageOf(error)
+  }
   composer.value?.focus()
 }
 
@@ -531,13 +593,13 @@ async function send(): Promise<void> {
   try {
     await sendMessage(session.value.id, question, (event) => applyEvent(assistant, event))
   } catch (error) {
-    assistant.error = messageOf(error)
+    assistant.error = guardAuth(error) ? '登录已过期，请重新登录' : messageOf(error)
   } finally {
     assistant.pending = false
     busy.value = false
     stopTimer()
     // 首轮结束后标题才定下来，刷新列表让侧栏显示真实标题
-    void refreshSessions()
+    if (!showLogin.value) void refreshSessions().catch(() => {})
     void scrollToBottom()
   }
 }
@@ -581,15 +643,22 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app">
+  <LoginView
+    v-if="showLogin"
+    :register-open="auth.register_open"
+    @logged-in="onLoggedIn"
+  />
+  <div v-else class="app">
     <Sidebar
       :sessions="sidebarSessions"
       :current-id="session?.id ?? ''"
       :busy="busy"
       :disabled="!ready"
+      :username="auth.username"
       @new-session="onNewSession"
       @select="onSelectSession"
       @delete="onDeleteSession"
+      @logout="onLogout"
     />
 
     <div class="main">

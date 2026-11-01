@@ -24,14 +24,16 @@ class FakeStore:
         self.persisted: list[dict[str, Any]] = []
         self.events: dict[str, int] = {}
         self.deleted: list[str] = []
+        self.created: list[tuple[str, str | None]] = []
 
     def get_session(self, session_id: str):
         if session_id not in self.existing:
             return None
         return type("Row", (), {"turns": 1, "id": session_id})()
 
-    def create_session(self, session_id: str) -> None:
+    def create_session(self, session_id: str, owner: str | None = None) -> None:
         self.existing.add(session_id)
+        self.created.append((session_id, owner))
 
     def delete_session(self, session_id: str):
         self.deleted.append(session_id)
@@ -53,7 +55,14 @@ class FakeStore:
         return len(records)
 
 
-def _session_dir(root: Path, name: str, *, turns: list[tuple[str, str]], files: list[dict]) -> Path:
+def _session_dir(
+    root: Path,
+    name: str,
+    *,
+    turns: list[tuple[str, str]],
+    files: list[dict],
+    owner: str | None = None,
+) -> Path:
     directory = root / name
     directory.mkdir(parents=True)
     messages = []
@@ -67,6 +76,7 @@ def _session_dir(root: Path, name: str, *, turns: list[tuple[str, str]], files: 
         turn_seq=len(turns),
         files=files,
         messages=messages_to_dict(messages),
+        owner=owner,
     )
     (directory / store.TRACE_NAME).write_text(
         "\n".join(
@@ -88,6 +98,7 @@ def test_plan_groups_messages_into_turns(tmp_path: Path) -> None:
         "20261030-090000-aaaa",
         turns=[("问题一", "答一"), ("问题二", "答二")],
         files=[{"name": "a.csv", "size": 1, "sha256": "x" * 16}],
+        owner="alice",
     )
 
     plan = backfill.plan_session(directory)
@@ -96,6 +107,8 @@ def test_plan_groups_messages_into_turns(tmp_path: Path) -> None:
     assert [len(turn) for turn in plan["turns"]] == [2, 2]
     assert plan["uploads"] == [{"name": "a.csv", "size": 1, "sha256": "x" * 16}]
     assert len(plan["trace"]) == 2
+    # 归属必须跟着计划进库，否则迁完全变无主（ADR-024）
+    assert plan["owner"] == "alice"
 
 
 def test_plan_skips_unknown_dirs_and_empty_sessions(tmp_path: Path) -> None:

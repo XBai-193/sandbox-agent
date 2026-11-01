@@ -32,9 +32,13 @@ class FileHistoryStore:
     def _dir(self, session_id: str) -> Path:
         return self._workspace / session_id
 
-    def create_session(self, session_id: str) -> None:
-        # 目录在 Session.create 里建；这里无事可做（保持接口一致）
-        self._dir(session_id).mkdir(parents=True, exist_ok=True)
+    def create_session(self, session_id: str, owner: str | None = None) -> None:
+        # 目录在 Session.create 里建；这里无事可做——但归属必须当场落盘，
+        # 否则重启后在"首次提问/上传"之前归属就丢了（ADR-024）
+        directory = self._dir(session_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        if owner is not None:
+            store.write_state(directory, owner=owner)
 
     def get_session(self, session_id: str) -> SessionRow | None:
         directory = self._dir(session_id)
@@ -51,10 +55,11 @@ class FileHistoryStore:
             created_at=store.created_at_of(directory, state),
             updated_at=str(state.get("updated_at") or ""),
             uploads=list(state.get("files") or []),
+            owner=str(state.get("owner") or "") or None,
         )
 
-    def list_sessions(self, live: set[str]) -> list[dict[str, Any]]:
-        return store.list_records(self._workspace, live)
+    def list_sessions(self, live: set[str], owner: str | None = None) -> list[dict[str, Any]]:
+        return store.list_records(self._workspace, live, owner)
 
     def persist(
         self,

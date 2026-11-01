@@ -15,6 +15,20 @@ import os
 from pathlib import Path
 
 _WINDOWS_PIPES = ("dockerDesktopLinuxEngine", "docker_engine")
+_ERROR_PIPE_BUSY = 231
+
+
+def _pipe_exists(pipe: str) -> bool:
+    """探测命名管道是否存在。
+
+    管道实例全忙时 ``Path.exists()`` 会抛 ``WinError 231`` 而不是返回 False
+    （docker-py 保持连接后就会触发）。繁忙本身就说明管道存在，应视为可用，
+    否则整个池会在启动时误判“没有 Docker 端点”。
+    """
+    try:
+        return Path(rf"\\.\pipe\{pipe}").exists()
+    except OSError as exc:
+        return getattr(exc, "winerror", None) == _ERROR_PIPE_BUSY
 
 
 def ensure_docker_endpoint() -> str | None:
@@ -26,7 +40,7 @@ def ensure_docker_endpoint() -> str | None:
         return None
 
     for pipe in _WINDOWS_PIPES:
-        if Path(rf"\\.\pipe\{pipe}").exists():
+        if _pipe_exists(pipe):
             endpoint = f"npipe:////./pipe/{pipe}"
             os.environ["DOCKER_HOST"] = endpoint
             return endpoint

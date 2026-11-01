@@ -40,17 +40,17 @@ class PgHistoryStore:
         self._pool = pool
 
     # ------------------------------------------------------------------ 元信息
-    def create_session(self, session_id: str) -> None:
+    def create_session(self, session_id: str, owner: str | None = None) -> None:
         with self._pool.connection() as conn:
             conn.execute(
-                "INSERT INTO sessions (id) VALUES (%s) ON CONFLICT (id) DO NOTHING",
-                (session_id,),
+                "INSERT INTO sessions (id, owner) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING",
+                (session_id, owner),
             )
 
     def get_session(self, session_id: str) -> SessionRow | None:
         with self._pool.connection() as conn:
             row = conn.execute(
-                "SELECT id, title, turns, turn_seq, created_at, updated_at"
+                "SELECT id, title, turns, turn_seq, created_at, updated_at, owner"
                 " FROM sessions WHERE id = %s",
                 (session_id,),
             ).fetchone()
@@ -71,16 +71,23 @@ class PgHistoryStore:
                 {"name": item["name"], "size": int(item["size_bytes"]), "sha256": item["sha256"]}
                 for item in uploads
             ],
+            owner=str(row["owner"]) if row["owner"] else None,
         )
 
-    def list_sessions(self, live: set[str]) -> list[dict[str, Any]]:
+    def list_sessions(self, live: set[str], owner: str | None = None) -> list[dict[str, Any]]:
+        query = (
+            "SELECT s.id, s.title, s.turns, s.created_at, s.updated_at,"
+            "       (SELECT count(*) FROM uploads u WHERE u.session_id = s.id) AS files"
+            " FROM sessions s WHERE s.turns > 0"
+        )
+        params: tuple[Any, ...] = ()
+        if owner is not None:
+            # 无主老会话对所有登录用户可见（ADR-024），和自己的会话一起返回
+            query += " AND (s.owner = %s OR s.owner IS NULL)"
+            params = (owner,)
+        query += " ORDER BY s.updated_at DESC, s.id DESC"
         with self._pool.connection() as conn:
-            rows = conn.execute(
-                "SELECT s.id, s.title, s.turns, s.created_at, s.updated_at,"
-                "       (SELECT count(*) FROM uploads u WHERE u.session_id = s.id) AS files"
-                " FROM sessions s WHERE s.turns > 0"
-                " ORDER BY s.updated_at DESC, s.id DESC"
-            ).fetchall()
+            rows = conn.execute(query, params).fetchall()
         return [
             {
                 "id": row["id"],

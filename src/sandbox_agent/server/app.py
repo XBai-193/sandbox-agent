@@ -20,8 +20,8 @@ from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langchain_core.callbacks import BaseCallbackHandler
 from pydantic import BaseModel, Field
@@ -32,6 +32,18 @@ from ..logging_setup import setup_logging
 from ..runner import execute_turn
 from ..sandbox.pool import LeasePool, WaitInfo
 from ..sandbox.runtime import artifact_kind
+from .auth import (
+    AUTH_COOKIE,
+    PUBLIC_PATHS,
+    USERNAME_RE,
+    dummy_hash,
+    hash_password,
+    issue_token,
+    load_or_create_secret,
+    make_user_store,
+    read_token,
+    verify_password,
+)
 from .history import make_history_store
 from .manager import SessionCapacityError, SessionManager, WebSession
 
@@ -43,6 +55,17 @@ WEB_DIST = ROOT / "web" / "dist"
 
 class MessageIn(BaseModel):
     content: str = Field(min_length=1, max_length=8000)
+
+
+class RegisterIn(BaseModel):
+    # 用户名与 auth.USERNAME_RE 同源：要进 cookie 载荷与 PG 主键，收紧字符集
+    username: str = Field(min_length=2, max_length=32, pattern=USERNAME_RE.pattern)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class LoginIn(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
 
 
 class ToolStream(BaseCallbackHandler):
@@ -253,6 +276,11 @@ def create_app(
         checkpointer=getattr(backend, "checkpointer", None),
         tracer_factory=tracer_factory,
     )
+    # 账号存储与历史存储同一套双后端约定；PG 启用时复用同一个连接池
+    user_store = make_user_store(settings, pool=getattr(backend, "pool", None))
+    # 登录关闭时不碰 secret 文件、也不包 middleware：单用户/CI 路径零变化。
+    # 开启时 secret 缺失会自动生成并固化到 workspace/.auth_secret（重启不掉登录态）
+    auth_secret = load_or_create_secret(settings) if settings.auth_enabled else b""
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> Iterator[None]:
@@ -276,6 +304,36 @@ def create_app(
         openapi_url="/api/openapi.json",
     )
 
+    if settings.auth_enabled:
+
+        @app.middleware("http")
+        async def require_login(request: Request, call_next: Any) -> Any:
+            """登录门禁：/api/* 需要有效 cookie；SPA 外壳与白名单路径放行。
+
+            非 /api/* 必须公开——否则未登录用户连登录页所在的 index.html 都加载不出来。
+            """
+            path = request.url.path
+            if path in PUBLIC_PATHS or not path.startswith("/api/"):
+                return await call_next(request)
+            user = read_token(request.cookies.get(AUTH_COOKIE), auth_secret)
+            if user is None:
+                return JSONResponse({"detail": "未登录或登录已过期"}, status_code=401)
+            request.state.user = user
+            return await call_next(request)
+
+    def current_user(request: Request) -> str | None:
+        """登录未启用时恒为 None（middleware 不注册，request.state 上没有 user）。"""
+        return getattr(request.state, "user", None)
+
+    def ensure_owner(request: Request, session_id: str) -> None:
+        """auth 开启时校验会话归属；别人的会话按不存在处理，不泄露存在性（ADR-024）。"""
+        user = current_user(request)
+        if user is None:
+            return
+        owner = manager.owner_of(session_id)
+        if owner is not None and owner != user:
+            raise HTTPException(404, "会话不存在或已过期")
+
     def resolve(session_id: str) -> WebSession:
         try:
             return manager.get(session_id)
@@ -294,12 +352,66 @@ def create_app(
             "pool": manager.pool_stats(),
         }
 
+    # ------------------------------------------------------------------ 登录
+    @app.get("/api/auth/me")
+    def auth_me(request: Request) -> dict[str, Any]:
+        """前端启动时先问这个：禁用 → 直接进主界面；启用且未登录 → 渲染登录页。"""
+        if not settings.auth_enabled:
+            return {"enabled": False, "username": None, "register_open": False}
+        return {
+            "enabled": True,
+            "username": read_token(request.cookies.get(AUTH_COOKIE), auth_secret),
+            "register_open": settings.auth_allow_registration,
+        }
+
+    @app.post("/api/auth/register")
+    def auth_register(payload: RegisterIn) -> dict[str, Any]:
+        if not settings.auth_enabled:
+            raise HTTPException(400, "登录未启用")
+        if not settings.auth_allow_registration:
+            raise HTTPException(403, "注册已关闭，请联系管理员")
+        if not user_store.create(payload.username, hash_password(payload.password)):
+            raise HTTPException(409, "用户名已被占用")
+        logger.info("新用户注册：%s", payload.username)
+        return {"ok": True, "username": payload.username}
+
+    @app.post("/api/auth/login")
+    def auth_login(payload: LoginIn, response: Response) -> dict[str, str]:
+        if not settings.auth_enabled:
+            raise HTTPException(400, "登录未启用")
+        stored = user_store.get_hash(payload.username)
+        if stored is None:
+            # 不存在的用户名也跑一次等价哈希：否则响应耗时会泄露"这个名字存在吗"
+            verify_password(payload.password, dummy_hash())
+            raise HTTPException(401, "用户名或密码错误")
+        if not verify_password(payload.password, stored):
+            raise HTTPException(401, "用户名或密码错误")
+        ttl = settings.auth_token_ttl_hours * 3600
+        response.set_cookie(
+            AUTH_COOKIE,
+            issue_token(payload.username, auth_secret, ttl),
+            max_age=ttl,
+            httponly=True,
+            # 同源 SPA + Lax：跨站 POST 不带 cookie，等价于免费的 CSRF 防护
+            samesite="lax",
+            secure=settings.auth_cookie_secure,
+            path="/",
+        )
+        logger.info("用户登录：%s", payload.username)
+        return {"username": payload.username}
+
+    @app.post("/api/auth/logout")
+    def auth_logout(response: Response) -> dict[str, bool]:
+        # 幂等：本来就没登录时也返回 ok，前端登出流程不用分支
+        response.delete_cookie(AUTH_COOKIE, path="/")
+        return {"ok": True}
+
     @app.post("/api/sessions")
-    def create_session() -> dict[str, Any]:
+    def create_session(request: Request) -> dict[str, Any]:
         if settings.resolve_api_key() is None:
             raise HTTPException(400, "未配置模型 API Key，请检查 .env")
         try:
-            web_session = manager.create()
+            web_session = manager.create(owner=current_user(request))
         except SessionCapacityError as exc:
             raise HTTPException(429, str(exc)) from exc
         return _session_info(web_session)
@@ -313,13 +425,14 @@ def create_app(
             "queue_timeout_s": settings.pool_acquire_timeout_s,
         }
     @app.get("/api/sessions")
-    def list_sessions() -> dict[str, Any]:
-        """左侧栏的会话列表：落盘的 + 正在内存里的，按最近活动倒序。"""
-        return {"sessions": manager.list_sessions()}
+    def list_sessions(request: Request) -> dict[str, Any]:
+        """左侧栏的会话列表：落盘的 + 正在内存里的，按最近活动倒序（登录后按归属过滤）。"""
+        return {"sessions": manager.list_sessions(owner=current_user(request))}
 
     @app.post("/api/sessions/{session_id}/open")
-    def open_session(session_id: str) -> dict[str, Any]:
+    def open_session(session_id: str, request: Request) -> dict[str, Any]:
         """打开历史会话：已在内存直接用，否则按 workspace 目录重建（含历史与文件）。"""
+        ensure_owner(request, session_id)
         if settings.resolve_api_key() is None:
             raise HTTPException(400, "未配置模型 API Key，请检查 .env")
         try:
@@ -331,8 +444,9 @@ def create_app(
         return _session_info(web_session)
 
     @app.delete("/api/sessions/{session_id}")
-    def delete_session(session_id: str) -> dict[str, Any]:
+    def delete_session(session_id: str, request: Request) -> dict[str, Any]:
         """删除会话：先删存储与 thread，再删目录（产物与轨迹一起没）。"""
+        ensure_owner(request, session_id)
         try:
             web_session = manager.get(session_id)
         except KeyError:
@@ -342,24 +456,28 @@ def create_app(
         if web_session is not None:
             web_session.lock.release()
         existed, files = manager.delete(session_id)
+        if not existed:
+            # 存储里没有就到此为止，不回删同名目录：PG 迁移期 workspace/ 里可能留着
+            # 老会话目录，靠"猜一个 id 发 DELETE"就能删掉它们（与归属校验的 404 语义一致）
+            raise HTTPException(404, "会话不存在")
         directory = settings.workspace_dir / session_id
         if directory.exists():
             # 先 DB 后文件：文件删不掉只会留垃圾，反过来会留下指向不存在目录的会话行
             shutil.rmtree(directory, ignore_errors=True)
-        if not existed:
-            raise HTTPException(404, "会话不存在")
         return {"ok": True, "files": [{"name": name, "sha256": digest} for name, digest in files]}
 
     @app.get("/api/sessions/{session_id}/transcript")
-    def get_transcript(session_id: str) -> dict[str, Any]:
+    def get_transcript(session_id: str, request: Request) -> dict[str, Any]:
         """把历史渲染成"问答 + 工具步骤"，用于切换会话时回看。"""
+        ensure_owner(request, session_id)
         record = manager.transcript(session_id)
         if record is None:
             raise HTTPException(404, "会话不存在")
         return {"id": record.id, "title": record.title, "messages": record.messages}
 
     @app.get("/api/sessions/{session_id}/files")
-    def list_files(session_id: str) -> dict[str, Any]:
+    def list_files(session_id: str, request: Request) -> dict[str, Any]:
+        ensure_owner(request, session_id)
         web_session = resolve(session_id)
         files = [
             {"name": item.name, "size": item.size_bytes, "size_human": item.size_human}
@@ -370,8 +488,10 @@ def create_app(
     @app.post("/api/sessions/{session_id}/files")
     def upload_file(
         session_id: str,
+        request: Request,
         file: Annotated[UploadFile, File()],
     ) -> dict[str, Any]:
+        ensure_owner(request, session_id)
         web_session = resolve(session_id)
         name = safe_name(file.filename or "data")
         suffix = Path(name).suffix.lower()
@@ -400,8 +520,9 @@ def create_app(
         return {"name": staged.name, "size": staged.size_bytes, "size_human": staged.size_human}
 
     @app.delete("/api/sessions/{session_id}/files/{name}")
-    def delete_file(session_id: str, name: str) -> dict[str, bool]:
+    def delete_file(session_id: str, name: str, request: Request) -> dict[str, bool]:
         """把文件从会话里移除（不删宿主 data/ 里的副本，见 ADR-021）。"""
+        ensure_owner(request, session_id)
         web_session = resolve(session_id)
         # 与提问同一把锁：正在跑的一轮里删文件会让模型读到半新半旧的数据集
         if not web_session.lock.acquire(blocking=False):
@@ -417,7 +538,8 @@ def create_app(
         return {"ok": True}
 
     @app.get("/api/sessions/{session_id}/artifacts/{name:path}")
-    def get_artifact(session_id: str, name: str) -> FileResponse:
+    def get_artifact(session_id: str, name: str, request: Request) -> FileResponse:
+        ensure_owner(request, session_id)
         web_session = resolve(session_id)
         root = (web_session.session.directory / "artifacts").resolve()
         target = (root / name).resolve()
@@ -439,7 +561,8 @@ def create_app(
         return FileResponse(target)
 
     @app.post("/api/sessions/{session_id}/messages")
-    def post_message(session_id: str, payload: MessageIn) -> StreamingResponse:
+    def post_message(session_id: str, payload: MessageIn, request: Request) -> StreamingResponse:
+        ensure_owner(request, session_id)
         web_session = resolve(session_id)
         if not web_session.lock.acquire(blocking=False):
             raise HTTPException(409, "上一条还在处理中，请稍候")
@@ -662,6 +785,14 @@ def main() -> None:
         )
     else:
         logger.info("容器池已关闭（POOL_ENABLED=0）：回到一会话一容器")
+    if settings.auth_enabled:
+        logger.info(
+            "登录已启用：注册%s ｜ 账号存储 %s",
+            "开放" if settings.auth_allow_registration else "关闭",
+            "PostgreSQL users 表" if settings.pg_enabled else "workspace/.users.json",
+        )
+    else:
+        logger.info("登录未启用（SANDBOX_AGENT_AUTH_ENABLED=1 可开启多用户与会话隔离）")
     logger.info(
         "工作目录 %s ｜ 日志 %s",
         settings.workspace_dir.resolve(),

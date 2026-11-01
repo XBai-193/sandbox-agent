@@ -16,9 +16,25 @@ CREATE TABLE IF NOT EXISTS sessions (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- 老库迁移：CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，必须单独 ALTER（ADR-024）。
+-- owner 为 NULL = 启用登录之前创建的老会话，对所有登录用户可见
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS owner text;
+
 -- 左侧栏只列"问过话"的会话，和 store.list_records 的既有语义一致
 CREATE INDEX IF NOT EXISTS sessions_list_idx
   ON sessions (updated_at DESC, id DESC) WHERE turns > 0;
+
+-- 登录启用后的列表查询：按归属过滤 + 最近活动排序
+CREATE INDEX IF NOT EXISTS sessions_owner_list_idx
+  ON sessions (owner, updated_at DESC, id DESC) WHERE turns > 0;
+
+-- Web 登录账号（ADR-024）。存 pg_enabled 时由 ensure_schema 建表；
+-- pg_setup_on_start=0 的部署要由 DBA 一并预建这张表，漏了会让登录/注册 500
+CREATE TABLE IF NOT EXISTS users (
+  username      text        PRIMARY KEY CHECK (length(username) <= 64),
+  password_hash text        NOT NULL,           -- pbkdf2_sha256$迭代$盐$哈希（auth.py）
+  created_at    timestamptz NOT NULL DEFAULT now()
+);
 
 CREATE TABLE IF NOT EXISTS session_messages (
   seq         bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
