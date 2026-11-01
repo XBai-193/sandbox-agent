@@ -31,6 +31,15 @@ class StagedFile:
     def size_human(self) -> str:
         return _human_size(self.size_bytes)
 
+    @property
+    def available(self) -> bool:
+        """宿主耐久副本是否还在。
+
+        容器副本是临时的：租约结束、watchdog 回收、外部 `docker rm` 都会让它消失，
+        重新租到容器时会按这份宿主文件重放。因此“文件是否可用”以宿主为准。
+        """
+        return self.host_path.is_file()
+
 
 def _human_size(num: int) -> str:
     value = float(num)

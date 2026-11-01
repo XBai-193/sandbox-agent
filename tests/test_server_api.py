@@ -368,6 +368,27 @@ def test_open_restores_files_and_history(client: TestClient, settings: Settings)
 
     files = client.get(f"/api/sessions/{session_id}/files").json()["files"]
     assert [item["name"] for item in files] == ["a.csv"]
+    assert files[0]["available"] is True
+
+
+def test_files_endpoint_reports_missing_host_copy(client: TestClient, settings: Settings) -> None:
+    """宿主副本被清理后，chip 要能知道自己已经失效，而不是一直假装可用。"""
+    session_id = client.post("/api/sessions").json()["id"]
+    body = Path(settings.data_dir) / "a.csv"
+    body.parent.mkdir(parents=True, exist_ok=True)
+    body.write_text("x\n1\n", encoding="utf-8")
+
+    with body.open("rb") as handle:
+        uploaded = client.post(
+            f"/api/sessions/{session_id}/files",
+            files={"file": ("a.csv", handle, "text/csv")},
+        )
+    assert uploaded.status_code == 200, uploaded.text
+
+    body.unlink()
+    files = client.get(f"/api/sessions/{session_id}/files").json()["files"]
+    assert [item["name"] for item in files] == ["a.csv"]
+    assert files[0]["available"] is False
 
 
 def test_delete_session_removes_directory(client: TestClient, settings: Settings) -> None:

@@ -132,6 +132,35 @@ def test_stats_exposes_lease_counters(settings: Settings, fake_pool: FakePool) -
         pool.close()
 
 
+def test_is_live_follows_lease_table(settings: Settings, fake_pool: FakePool) -> None:
+    """运行时用 is_live 判断容器是否还归自己；归还后必须为假。"""
+    pool = _pool(settings, fake_pool, pool_reuse_containers=True)
+    try:
+        lease = pool.acquire("s1")
+        assert pool.is_live(lease) is True
+
+        pool.release(lease)
+        assert pool.is_live(lease) is False
+        assert pool.is_live(None) is False
+    finally:
+        pool.close()
+
+
+def test_reap_stale_marks_dead_and_destroys(settings: Settings, fake_pool: FakePool) -> None:
+    """watchdog 只摘租约不回调运行时，所以必须把 lease.dead 置上供 attached 判断。"""
+    pool = _pool(settings, fake_pool, pool_reuse_containers=True)
+    try:
+        lease = pool.acquire("s1")
+        threshold = max(settings.lease_idle_ttl_s, settings.cell_timeout_s * 3)
+
+        assert pool.reap_stale(now=lease.last_active + threshold + 1) == 1
+        assert lease.dead is True
+        assert pool.is_live(lease) is False
+        assert [item.container_id for item in fake_pool.destroyed] == [lease.container_id]
+    finally:
+        pool.close()
+
+
 def test_version_guard_rejects_incompatible_upstream(settings: Settings) -> None:
     class Broken:
         pass

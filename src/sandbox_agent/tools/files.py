@@ -15,6 +15,7 @@ import pandas as pd
 from langchain_core.tools import tool
 
 from ..ingest import ALLOWED_SUFFIXES, safe_name
+from ..sandbox.runtime import SandboxUnavailable
 from ..text import truncate
 
 if TYPE_CHECKING:
@@ -173,7 +174,25 @@ def _read_json_preview(path: Path, lines_mode: bool) -> str:
 def build_file_tools(session: Session):
     @tool("list_data_files", description=LIST_DESCRIPTION)
     def list_data_files() -> str:
-        return format_listing(session.runtime.list_files())
+        try:
+            listing = format_listing(session.runtime.list_files())
+        except SandboxUnavailable as exc:
+            # 工具层必须返回文本：异常逃出 ToolNode 会直接中断整轮对话
+            return (
+                f"读取沙箱文件列表失败：{exc}\n"
+                "容器恢复后已上传文件会自动重放；请稍后重试，若持续失败请检查 Docker。"
+            )
+        missing = [
+            name
+            for name, item in session.uploads.items()
+            if not getattr(item, "available", True)
+        ]
+        if missing:
+            listing += (
+                "\n\n注意：以下已登记文件在服务器上已丢失，当前无法读取；"
+                "请告诉用户需要重新上传：" + "、".join(missing)
+            )
+        return listing
 
     @tool("inspect_data_file", description=INSPECT_DESCRIPTION)
     def inspect_data_file(

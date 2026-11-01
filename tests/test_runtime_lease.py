@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from docker.errors import NotFound
 
 from sandbox_agent.config import Settings
 from sandbox_agent.sandbox.pool import LeasePool
@@ -128,3 +129,77 @@ def test_execution_ids_stay_monotonic_across_leases(runtime: SandboxRuntime) -> 
     assert second.exec_id == 2
     assert second.note is not None
     assert "重新分配" in second.note
+
+
+def test_dead_lease_is_detected_and_reattached(
+    runtime: SandboxRuntime, opened: list[FakeContainerSession], tmp_path: Path
+) -> None:
+    """watchdog 销毁容器后只留下 lease.dead；运行时必须重新租并重放文件。"""
+    source, uploads = _upload_file(tmp_path)
+    runtime.bind_upload_source(uploads)
+    runtime.ensure_attached()
+    lease = runtime._lease
+    assert lease is not None
+
+    # 模拟 watchdog：先标记 dead，再从池里摘除并销毁
+    lease.dead = True
+    runtime._pool.release(lease, discard=True)  # type: ignore[union-attr]
+    assert runtime.attached is False
+
+    runtime.ensure_attached()
+
+    assert runtime.attached is True
+    assert len(opened) == 2
+    assert (str(source), "/sandbox/data/orders.csv") in opened[1].copied
+
+
+def test_list_files_recovers_from_missing_container(
+    runtime: SandboxRuntime, opened: list[FakeContainerSession]
+) -> None:
+    """容器在 ensure_runtime 之后才消失时，list_files 要自愈并重试一次。"""
+    runtime.ensure_attached()
+    opened[0].error = NotFound(
+        '404 Client Error for http+docker://localnpipe/v1.56/containers/abc/exec: '
+        'Not Found ("No such container: abc")'
+    )
+
+    assert runtime.list_files() == ""
+    assert runtime._recoveries == 1
+    assert len(opened) == 2
+    assert runtime.attached is True
+
+
+def test_attach_setup_failure_discards_lease(
+    runtime: SandboxRuntime,
+    opened: list[FakeContainerSession],
+    fake_pool: FakePool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """租到容器后 _ensure_dirs/_replay 失败，不能留下“已附着但不可用”的半状态。"""
+
+    def failing_open(
+        settings: Settings, container_id: str, *, reset: bool = True
+    ) -> FakeContainerSession:
+        session = FakeContainerSession(container_id)
+        session.error = NotFound("No such container")
+        opened.append(session)
+        return session
+
+    monkeypatch.setattr("sandbox_agent.sandbox.runtime.open_clean_session", failing_open)
+
+    with pytest.raises(SandboxUnavailable):
+        runtime.ensure_attached()
+
+    assert runtime.attached is False
+    assert len(fake_pool.destroyed) == 1
+
+
+def test_missing_host_upload_is_skipped(runtime: SandboxRuntime, opened: list, tmp_path: Path) -> None:
+    """宿主副本已丢：重放跳过、记入 missing_uploads，不能挡住整轮。"""
+    missing = tmp_path / "gone.csv"
+    runtime.bind_upload_source({"gone.csv": staged("gone.csv", missing)})
+
+    runtime.ensure_attached()
+
+    assert opened[0].copied == []
+    assert runtime.missing_uploads == frozenset({"gone.csv"})

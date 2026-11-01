@@ -55,6 +55,10 @@ const composer = ref<HTMLTextAreaElement | null>(null)
 const dragging = ref(false)
 const attachInput = ref<HTMLInputElement | null>(null)
 const removing = ref('')
+// 切换会话期间禁用发送/上传：避免消息或文件落到切换前的会话
+const switching = ref(false)
+// 会话切换的请求序号：快速点 A→B 时只允许最后一次激活写状态
+let activationSeq = 0
 
 let timer: number | undefined
 let observer: ResizeObserver | undefined
@@ -102,7 +106,7 @@ function pushToken(target: ChatMessageType, text: string): void {
   }, 60)
 }
 
-const ready = computed(() => Boolean(session.value) && !bootError.value)
+const ready = computed(() => Boolean(session.value) && !bootError.value && !switching.value)
 const canSend = computed(() => ready.value && !busy.value && input.value.trim().length > 0)
 const currentTitle = computed(
   () => sessions.value.find((item) => item.id === session.value?.id)?.title || '新会话',
@@ -264,33 +268,56 @@ async function refreshSessions(): Promise<void> {
 
 /** 新建一个空会话；旧会话原样留在列表里，不再删除。 */
 async function startNewSession(): Promise<void> {
-  session.value = await createSession()
-  messages.value = []
-  files.value = []
-  fileError.value = ''
-  await refreshSessions()
+  const seq = ++activationSeq
+  switching.value = true
+  try {
+    const info = await createSession()
+    if (seq !== activationSeq) return
+    session.value = info
+    messages.value = []
+    files.value = []
+    fileError.value = ''
+    await refreshSessions()
+  } finally {
+    if (seq === activationSeq) switching.value = false
+  }
 }
 
 /** 打开一个会话：恢复服务端上下文 + 回看落盘的问答 + 取回文件与产物。 */
 async function activate(id: string): Promise<void> {
-  session.value = await openSession(id)
-  fileError.value = ''
-  const [transcript, data] = await Promise.all([loadTranscript(id), listFiles(id)])
-  files.value = data.files
-  messages.value = transcript.messages.map((item) => ({
-    id: `${id}-${item.id}`,
-    role: item.role,
-    content: item.content,
-    tools: (item.tools ?? []).map((step) => ({
-      ...step,
-      id: `${id}-${item.id}-${step.id}`,
-      running: false,
-    })),
-    artifacts: [],
-    pending: false,
-  }))
-  attachArtifacts(messages.value, data.artifacts)
-  await scrollToBottom()
+  const seq = ++activationSeq
+  switching.value = true
+  try {
+    // 先并发取完再原子赋值：失败时界面停在旧会话，不会出现“id 是新的、文件是旧的”
+    const info = await openSession(id)
+    const [transcript, data] = await Promise.all([loadTranscript(id), listFiles(id)])
+    if (seq !== activationSeq) return
+
+    session.value = info
+    fileError.value = ''
+    files.value = data.files
+    messages.value = transcript.messages.map((item) => ({
+      id: `${id}-${item.id}`,
+      role: item.role,
+      content: item.content,
+      tools: (item.tools ?? []).map((step) => ({
+        ...step,
+        id: `${id}-${item.id}-${step.id}`,
+        running: false,
+      })),
+      artifacts: [],
+      pending: false,
+    }))
+    attachArtifacts(messages.value, data.artifacts)
+
+    const missing = data.files.filter((file) => file.available === false)
+    if (missing.length) {
+      fileError.value = `${missing.map((file) => file.name).join('、')} 已丢失，请重新上传`
+    }
+    await scrollToBottom()
+  } finally {
+    if (seq === activationSeq) switching.value = false
+  }
 }
 
 /** 还原的问答里没有产物事件，按正文里的 [[chart:名字]] 把图挂回去。 */
@@ -350,22 +377,37 @@ async function onDeleteSession(id: string): Promise<void> {
   else await startNewSession()
 }
 
-async function refreshFiles(): Promise<void> {
-  if (!session.value) return
-  const data = await listFiles(session.value.id)
+async function refreshFiles(expectedId?: string): Promise<void> {
+  const id = session.value?.id
+  if (!id) return
+  if (expectedId !== undefined && expectedId !== id) return
+  const data = await listFiles(id)
+  // 请求期间可能已经切到别的会话：过期响应不能覆盖当前 chip
+  if (session.value?.id !== id) return
   files.value = data.files
 }
 
 async function onUpload(list: File[]): Promise<void> {
-  if (!session.value) return
+  const target = session.value
+  if (!target) return
+  // 捕获发起时的会话：上传途中切走，响应也不能写进新会话的 chip
+  const id = target.id
   fileError.value = ''
   for (const file of list) {
     try {
-      const item = await uploadFile(session.value.id, file)
+      const item = await uploadFile(id, file)
+      if (session.value?.id !== id) continue
       if (!files.value.some((existing) => existing.name === item.name)) files.value.push(item)
     } catch (error) {
       if (guardAuth(error)) return
-      fileError.value = `${file.name}：${messageOf(error)}`
+      if (session.value?.id === id) fileError.value = `${file.name}：${messageOf(error)}`
+    }
+  }
+  if (session.value?.id === id) {
+    try {
+      await refreshFiles(id)
+    } catch (error) {
+      if (!guardAuth(error)) fileError.value = messageOf(error)
     }
   }
 }
@@ -401,15 +443,19 @@ function onDrop(event: DragEvent): void {
 }
 
 async function onRemoveFile(name: string): Promise<void> {
-  if (!session.value || busy.value || removing.value) return
+  const target = session.value
+  if (!target || busy.value || removing.value) return
+  const id = target.id
   fileError.value = ''
   removing.value = name
   try {
-    await deleteFile(session.value.id, name)
-    files.value = files.value.filter((item) => item.name !== name)
+    await deleteFile(id, name)
+    if (session.value?.id === id) {
+      files.value = files.value.filter((item) => item.name !== name)
+    }
   } catch (error) {
     if (guardAuth(error)) return
-    fileError.value = `${name}：${messageOf(error)}`
+    if (session.value?.id === id) fileError.value = `${name}：${messageOf(error)}`
   } finally {
     removing.value = ''
   }
@@ -703,7 +749,11 @@ onBeforeUnmount(() => {
         >
           <!-- 附件行：文件清单跟着这次提问走，不再占侧栏 -->
           <div v-if="files.length" class="attach-row">
-            <div v-for="file in files" :key="file.name" class="attach-chip">
+            <div
+              v-for="file in files"
+              :key="file.name"
+              :class="['attach-chip', { missing: file.available === false }]"
+            >
               <svg
                 class="attach-icon"
                 viewBox="0 0 24 24"
@@ -719,6 +769,13 @@ onBeforeUnmount(() => {
               </svg>
               <span class="attach-name" :title="file.name">{{ file.name }}</span>
               <span class="attach-size">{{ file.size_human }}</span>
+              <span
+                v-if="file.available === false"
+                class="attach-missing"
+                title="服务器上的副本已丢失，请重新上传"
+              >
+                已丢失
+              </span>
               <button
                 class="attach-remove"
                 type="button"

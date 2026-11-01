@@ -13,7 +13,7 @@
 | 改提示词与回答规范 | `src/sandbox_agent/prompts.py` |
 | 改工具（ACI） | `src/sandbox_agent/tools/`，先读 ADR-003 |
 | 新增技能 | `README.md` §11.1，技能放 `skills/` |
-| 改沙箱 / 容器池 | `src/sandbox_agent/sandbox/`，先读 ADR-001/013/014 |
+| 改沙箱 / 容器池 | `src/sandbox_agent/sandbox/`，先读 ADR-001/013/014/025 |
 | 改数字校验 / 占位符回填 | `src/sandbox_agent/verify.py`，ADR-017/018 |
 | 改截断续写 / 输出上限 | `src/sandbox_agent/runner.py` 的 `continue_if_truncated`，ADR-019 |
 | 改思考内容展示 | `src/sandbox_agent/agent.py` 的 `ReasoningChatModel`，ADR-020 |

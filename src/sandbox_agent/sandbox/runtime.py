@@ -207,6 +207,8 @@ class SandboxRuntime:
         self._lock = threading.RLock()
         self._session: InteractiveSandboxSession | None = None
         self._uploaded: dict[str, Path] = {}
+        # 宿主副本已丢失的登记文件：不挡执行，但要让 /files 与模型知道它们不可用
+        self._missing_uploads: set[str] = set()
         # 容器内的技能文件副本：remote → (size, mtime)。值变了才重拷，也是"被篡改"的判据
         self._skill_files: dict[str, tuple[int, float]] = {}
         self._seen_artifacts: dict[str, tuple[int, float]] = {}
@@ -233,7 +235,16 @@ class SandboxRuntime:
 
     @property
     def attached(self) -> bool:
-        return self._session is not None
+        """当前是否真的挂着一个可用容器。
+
+        池模式下不能只看 ``_session``：watchdog / 外部 ``docker rm`` 可能已经销毁
+        容器，而运行时手里还留着旧指针。租约不再有效就视为未附着，让上层重新租。
+        """
+        if self._session is None:
+            return False
+        if self._pool is None:
+            return True
+        return self._pool.is_live(self._lease)
 
     def ensure_attached(
         self,
@@ -242,8 +253,12 @@ class SandboxRuntime:
         on_wait: Callable[[Any], None] | None = None,
     ) -> None:
         with self._lock:
-            if self._session is not None:
+            if self.attached:
+                self._touch_lease_unlocked()
                 return
+            if self._session is not None or self._lease is not None:
+                # 容器已被回收但指针还在：先清干净，否则会在死容器上继续执行
+                self._detach_unlocked(discard=True)
             if self._pool is None:
                 self._start_unlocked()
                 return
@@ -265,26 +280,29 @@ class SandboxRuntime:
         except PoolUnavailable as exc:
             raise SandboxUnavailable(str(exc)) from exc
 
+        self._lease = lease
+        self._session = None
         try:
             # 全新容器（一次性模式下总是如此）无需清理；复用容器才重启 + 清目录
-            session = open_clean_session(self._settings, lease.container_id, reset=lease.reused)
+            self._session = open_clean_session(self._settings, lease.container_id, reset=lease.reused)
+            # 下面几项是"容器作用域"状态：换了容器必须清零，否则会串文件、串产物、漏回传
+            self._uploaded.clear()
+            self._missing_uploads.clear()
+            self._skill_files.clear()
+            self._seen_artifacts.clear()
+            self._ensure_dirs()
+            self._replay_uploads()
         except Exception as exc:
-            self._pool.discard(lease)
+            # 任何一步失败都不能留下"已附着但目录没建/文件没重放"的半状态
+            self._lease_rotated = False
+            self._detach_unlocked(discard=True)
             self._tracer.event("sandbox_attach_failed", container=lease.short_id, error=repr(exc))
             raise SandboxUnavailable(f"沙箱容器不可用：{_redact(str(exc))}") from exc
 
-        self._lease = lease
-        self._session = session
         self._lease_rotated = self._ever_leased
         self._ever_leased = True
-        # 下面三项是"容器作用域"状态：换了容器必须清零，否则会串文件、串产物、漏回传
-        self._uploaded.clear()
-        self._skill_files.clear()
-        self._seen_artifacts.clear()
         self._hard_failures = 0
         self._started_at = time.time()
-        self._ensure_dirs()
-        self._replay_uploads()
         elapsed = round((time.perf_counter() - started) * 1000)
         self._tracer.event("lease_acquired", container=lease.short_id, duration_ms=elapsed)
         logger.info("会话 %s 已挂上容器 %s（%d ms）", self._session_id, lease.short_id, elapsed)
@@ -292,7 +310,9 @@ class SandboxRuntime:
     def start(self) -> None:
         with self._lock:
             if self._pool is not None:
-                if self._session is None:
+                if not self.attached:
+                    if self._session is not None or self._lease is not None:
+                        self._detach_unlocked(discard=True)
                     self._attach_unlocked()
                 return
             self._start_unlocked()
@@ -352,6 +372,7 @@ class SandboxRuntime:
                 self._last_uptime = int(time.time() - self._started_at)
             self._started_at = None
             self._uploaded.clear()
+            self._missing_uploads.clear()
             self._skill_files.clear()
             self._seen_artifacts.clear()
         if lease is not None and self._pool is not None:
@@ -411,7 +432,11 @@ class SandboxRuntime:
         return expected
 
     def sync_uploads(self, uploads: dict[str, StagedFile] | None = None) -> list[str]:
-        """把会话登记过、但还没进容器的文件补齐（幂等）。"""
+        """把会话登记过、但还没进容器的文件补齐（幂等）。
+
+        宿主副本已丢失的登记项只记账、不拷贝：``/files`` 会把它标成不可用，
+        由用户在界面上重新上传；这里不能因为一个旧登记就让整轮起不来。
+        """
         source = uploads if uploads is not None else (self._upload_source or {})
         with self._lock:
             self._require_session()
@@ -420,10 +445,20 @@ class SandboxRuntime:
                 remote = f"{DATA_DIR}/{name}"
                 if remote in self._uploaded:
                     continue
+                if not staged.host_path.is_file():
+                    self._missing_uploads.add(name)
+                    self._tracer.event("replay_missing", name=name)
+                    continue
                 try:
                     self._copy_upload(staged.host_path, remote)
+                except FileNotFoundError:
+                    # 检查与拷贝之间宿主副本被清理：按“已丢失”处理，不挡这一轮
+                    self._missing_uploads.add(name)
+                    self._tracer.event("replay_missing", name=name)
+                    continue
                 except SandboxUnavailable:
                     raise
+                self._missing_uploads.discard(name)
                 synced.append(name)
             if synced:
                 self._tracer.event("upload_replay", files=synced)
@@ -440,10 +475,11 @@ class SandboxRuntime:
         with self._lock:
             # 先销账再删文件：顺序反过来的话，删的过程中换租会被 sync_uploads 重新拷回
             self._uploaded.pop(remote, None)
-            if self._session is None:
+            if not self.attached:
                 return  # 没租到容器，本来就没有副本
+            self._touch_lease_unlocked()
             try:
-                self._session.execute_command(f"rm -f {shlex.quote(remote)}")
+                self._session.execute_command(f"rm -f {shlex.quote(remote)}")  # type: ignore[union-attr]
             except (SandboxError, DockerException) as exc:
                 raise SandboxUnavailable(f"移除文件失败：{exc}") from exc
             self._tracer.event("upload_removed", filename=name, remote=remote)
@@ -464,8 +500,9 @@ class SandboxRuntime:
             return []
 
         with self._lock:
-            if self._session is None:
+            if not self.attached:
                 return []
+            self._touch_lease_unlocked()
             pending: list[tuple[Path, str, tuple[int, float]]] = []
             for skill in skills:
                 for sub in ("scripts", "references"):
@@ -526,29 +563,66 @@ class SandboxRuntime:
     def _replay_uploads(self) -> None:
         """租到新容器后重放文件；失败要显式记录，不能假装数据还在。"""
         assert self._session is not None
-        if self._upload_source is not None:
-            items = [(f"{DATA_DIR}/{name}", staged.host_path) for name, staged in self._upload_source.items()]
+        if self._upload_source is None:
+            for remote, host in list(self._uploaded.items()):
+                try:
+                    self._session.copy_to_runtime(str(host), remote)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("重放上传文件失败 %s: %s", remote, exc)
+                    self._tracer.event("replay_failed", remote=remote, error=repr(exc))
         else:
-            items = list(self._uploaded.items())
-        for remote, host in items:
-            try:
-                self._session.copy_to_runtime(str(host), remote)
-                self._uploaded[remote] = host
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("重放上传文件失败 %s: %s", remote, exc)
-                self._tracer.event("replay_failed", remote=remote, error=repr(exc))
+            for name, staged in list(self._upload_source.items()):
+                remote = f"{DATA_DIR}/{name}"
+                if not staged.host_path.is_file():
+                    # 宿主副本已丢：容器里补不回来，交给 /files 标记“需要重新上传”
+                    self._missing_uploads.add(name)
+                    self._tracer.event("replay_missing", name=name)
+                    continue
+                try:
+                    self._session.copy_to_runtime(str(staged.host_path), remote)
+                    self._uploaded[remote] = staged.host_path
+                    self._missing_uploads.discard(name)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("重放上传文件失败 %s: %s", remote, exc)
+                    self._tracer.event("replay_failed", remote=remote, error=repr(exc))
         # 技能文件与上传文件同属"换容器就必须补回来"的东西，跟着这里一起重放
         self._replay_skills()
 
     def list_files(self) -> str:
+        """列出容器内文件；遇到容器失效时自愈并重试一次。
+
+        这条路径没有 ``execute`` 那样的外层重试：容器如果在 ``ensure_runtime``
+        之后、工具调用之前被回收，必须在这里自己发现并换租，否则
+        ``docker.errors.NotFound`` 会一路冒到 ToolNode 把整轮打断。
+        """
         with self._lock:
-            self._require_session()
-            # 注意：llm-sandbox 的 execute_command 不做 shell 解析，管道/重定向都会被当成参数，
-            # 所以这里只用 find 的 -printf，排序放到 Python 侧做。
-            cmd = f"find {DATA_DIR} {WORK_DIR} {OUT_DIR} -type f -printf '%p\\t%s\\t%TY-%Tm-%Td %TH:%TM\\n'"
-            result = self._session.execute_command(cmd)  # type: ignore[union-attr]
-            lines = sorted((result.stdout or "").strip().splitlines())
-            return "\n".join(lines)
+            try:
+                return self._list_files_unlocked()
+            except (SandboxUnavailable, SandboxError, DockerException) as exc:
+                logger.warning("读取沙箱文件列表失败，尝试重建容器：%s", exc)
+                if not self._recover():
+                    raise SandboxUnavailable(f"读取沙箱文件列表失败：{_redact(str(exc))}") from exc
+                try:
+                    return self._list_files_unlocked()
+                except (SandboxUnavailable, SandboxError, DockerException) as retry_exc:
+                    raise SandboxUnavailable(
+                        f"读取沙箱文件列表失败：{_redact(str(retry_exc))}"
+                    ) from retry_exc
+
+    def _list_files_unlocked(self) -> str:
+        self._require_session()
+        # 注意：llm-sandbox 的 execute_command 不做 shell 解析，管道/重定向都会被当成参数，
+        # 所以这里只用 find 的 -printf，排序放到 Python 侧做。
+        cmd = f"find {DATA_DIR} {WORK_DIR} {OUT_DIR} -type f -printf '%p\\t%s\\t%TY-%Tm-%Td %TH:%TM\\n'"
+        result = self._session.execute_command(cmd)  # type: ignore[union-attr]
+        lines = sorted((result.stdout or "").strip().splitlines())
+        return "\n".join(lines)
+
+    @property
+    def missing_uploads(self) -> frozenset[str]:
+        """宿主副本已丢失、当前无法重放到容器的登记文件名。"""
+        with self._lock:
+            return frozenset(self._missing_uploads)
 
     # ------------------------------------------------------------------ 执行
     def execute(self, code: str, purpose: str = "") -> ExecResult:
@@ -586,8 +660,6 @@ class SandboxRuntime:
                         stderr="沙箱当前不可用，且自动重建失败。请检查 Docker 是否运行、镜像是否存在。",
                         duration_ms=0,
                     )
-            if self._pool is not None and self._lease is not None:
-                self._pool.touch(self._lease)
 
             # 注入耗时不计入 cell_timeout：它是内核初始化，不是用户代码
             self._ensure_emit()
@@ -678,12 +750,22 @@ class SandboxRuntime:
         except Exception as exc:  # noqa: BLE001 - 注入失败只降级，不阻塞执行
             logger.warning("emit 注入失败（本轮按无 emit 处理）：%s", exc)
 
+    def _touch_lease_unlocked(self) -> None:
+        """刷新租约心跳：所有碰容器的操作都算“还在用”，避免被 watchdog 误杀。"""
+        if self._pool is not None and self._lease is not None and self._session is not None:
+            self._pool.touch(self._lease)
+
     def _require_session(self) -> None:
+        if self._pool is not None and self._session is not None and not self.attached:
+            # 容器已被 watchdog / 外部删除：先清掉悬空指针，让调用方走重建路径
+            self._detach_unlocked(discard=True)
+            raise SandboxUnavailable("沙箱租约已失效（容器可能已被回收），需要重新获取容器")
         if self._session is None:
             if self._pool is not None:
                 # 池模式下绝不隐式建容器：否则会绕过池，池容量与回收全部失效
                 raise SandboxUnavailable("沙箱租约已释放，需要重新获取容器")
             self._start_unlocked()
+        self._touch_lease_unlocked()
         if self._hard_failures >= 2:
             raise SandboxUnavailable("连续失败次数过多")
 
@@ -848,7 +930,7 @@ class SandboxRuntime:
             "executions": self._exec_seq,
             "recoveries": self._recoveries,
             "uptime_s": uptime,
-            "running": self._session is not None,
+            "running": self.attached,
             "skills": len(self._skill_files),
             "lease": None
             if lease is None

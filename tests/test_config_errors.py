@@ -40,3 +40,22 @@ def test_explains_auth_and_model_errors() -> None:
 
 def test_unknown_error_returns_none() -> None:
     assert explain_model_error(RuntimeError("something unexpected")) is None
+
+
+def test_container_404_is_not_explained_as_model_error() -> None:
+    """docker.errors.NotFound 的文本也含 404，不能因此让用户去查模型配置。"""
+    exc = RuntimeError(
+        "404 Client Error for http+docker://localnpipe/v1.56/containers/abc/exec: "
+        'Not Found ("No such container: abc")'
+    )
+    hint = explain_model_error(exc) or ""
+    assert "模型名" not in hint
+    assert "容器" in hint
+
+
+def test_real_docker_not_found_is_recognized_by_type() -> None:
+    from docker.errors import NotFound
+
+    hint = explain_model_error(NotFound('Not Found ("No such container: abc")')) or ""
+    assert "模型名" not in hint
+    assert "容器" in hint

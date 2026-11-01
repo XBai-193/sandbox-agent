@@ -81,9 +81,13 @@ class FakeContainerSession:
         self.stdout = "ok"
         self.exit_code = 0
         self.closed = False
+        # 模拟 docker.errors.NotFound 等容器侧异常；设置后所有命令都抛
+        self.error: Exception | None = None
 
     def execute_command(self, command: str) -> SimpleNamespace:
         self.commands.append(command)
+        if self.error is not None:
+            raise self.error
         if command.startswith("stat -c %s"):
             remote = command.split()[-1].strip("'\"")
             return SimpleNamespace(exit_code=0, stdout=str(self.sizes.get(remote, 0)), stderr="")
@@ -111,6 +115,7 @@ def staged(name: str, path: Path) -> SimpleNamespace:
         size_bytes=path.stat().st_size if path.exists() else 0,
         sha256="0" * 64,
         suffix=path.suffix,
+        available=path.is_file(),
     )
 
 

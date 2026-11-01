@@ -19,7 +19,7 @@ from typing import Any
 from langchain_core.messages import BaseMessage
 
 from .config import Settings
-from .ingest import StagedFile, stage_file
+from .ingest import StagedFile, safe_name, stage_file
 from .sandbox.pool import LeasePool, LeaseTimeout
 from .sandbox.runtime import SandboxRuntime, SandboxUnavailable
 from .trace import Tracer, TraceSink
@@ -135,19 +135,23 @@ class Session:
 
     # ------------------------------------------------------------------ 文件
     def restore_uploads(self, items: list[dict[str, Any]]) -> None:
-        """恢复落盘的文件清单：宿主副本已不在的条目直接跳过（用户可能清过 data/）。"""
+        """恢复落盘的文件清单。
+
+        宿主副本缺失时**仍保留登记**（只标记为不可用）：界面据此提示“已丢失，
+        请重新上传”，提示词与容器重放则会跳过它。直接丢弃登记会让用户以为
+        会话从来没传过这个文件。
+        """
         for item in items:
             name = str(item.get("name") or "")
             if not name or name in self.uploads:
                 continue
             host = self.settings.data_dir / name
             if not host.is_file():
-                logger.warning("会话 %s 的文件已不在 data/，跳过恢复：%s", self.session_id, name)
-                continue
+                logger.warning("会话 %s 的文件已不在 data/，标记为不可用：%s", self.session_id, name)
             self.uploads[name] = StagedFile(
                 host_path=host,
                 name=name,
-                size_bytes=int(item.get("size") or host.stat().st_size),
+                size_bytes=int(item.get("size") or (host.stat().st_size if host.is_file() else 0)),
                 sha256=str(item.get("sha256") or ""),
                 suffix=host.suffix.lower(),
             )
@@ -155,6 +159,11 @@ class Session:
     def upload(self, source: Path) -> StagedFile:
         """落盘 → 校验 → 登记。容器缺席时不阻塞，等租到容器再统一重放。"""
         staged = stage_file(source, self.settings.data_dir, self.settings.max_upload_mb)
+        # 同名旧登记已失效时先摘掉：否则重传后会留下一个永远读不到的 chip
+        base = safe_name(source.name)
+        stale = self.uploads.get(base)
+        if staged.name != base and stale is not None and not stale.available:
+            del self.uploads[base]
         self.uploads[staged.name] = staged
         self.tracer.event("file_staged", name=staged.name, size=staged.size_bytes, sha256=staged.sha256[:16])
         if self.runtime.attached:
@@ -200,10 +209,15 @@ class Session:
             self.ensure_runtime(wait=False)
 
     def attachment_note(self) -> str:
-        """给下一轮用户消息附加的文件清单（模型据此知道有哪些数据可用）。"""
-        if not self.uploads:
+        """给下一轮用户消息附加的文件清单（模型据此知道有哪些数据可用）。
+
+        只列宿主副本还在的文件：失效条目仍留在 ``uploads`` 里供界面提示重传，
+        但不能告诉模型“这个文件可用”，否则它会去读一个注定失败的路径。
+        """
+        available = {name: item for name, item in self.uploads.items() if item.available}
+        if not available:
             return ""
-        items = "、".join(f"{name}（{item.size_human}）" for name, item in self.uploads.items())
+        items = "、".join(f"{name}（{item.size_human}）" for name, item in available.items())
         return f"【可用数据文件】{items}\n"
 
     def seed_messages(self) -> list[BaseMessage]:

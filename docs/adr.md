@@ -910,3 +910,57 @@ emit("total", total)        # 宿主收到 @@EMIT@@ total<TAB>2815766
 **验证**：`tests/test_auth.py`（哈希/令牌/文件账号）、`tests/test_server_auth.py`
 （TestClient：门禁、注册/登录/登出、双客户端会话隔离、middleware 下的 SSE）、
 `tests/test_pg_auth.py`（`-m pg`：users 表、owner 往返与列表过滤、含 ALTER 的 schema 幂等）。
+
+---
+
+## ADR-025 容器租约失效自愈：attached 看租约，文件可用性看宿主副本
+
+**背景**：切回旧会话后，容器可能已被租约 watchdog 回收（默认 600s 无心跳）或外部
+`docker rm` 删除，但 `SandboxRuntime._session` 仍指着旧容器。旧实现用
+`_session is not None` 判断"已附着"，于是：
+`ensure_runtime()` 提前返回 → 模型调 `list_data_files` → `execute_command` 打到死容器
+→ `docker.errors.NotFound` 从 ToolNode 逃出 → 整轮 `agent.invoke` 中断。
+更糟的是 runner 的兜底 `explain_model_error` 用子串匹配 `"404"`，把容器 404
+误报成"模型名或网关地址不对"，把排查方向带偏。
+
+**决策**：
+
+1. **attached 以租约为准**：池模式下 `attached = _session 非空 and pool.is_live(lease)`；
+   watchdog 先 `lease.dead=True` 再从 `_live` 摘除，运行时无需被回调也能发现失效。
+2. **失效即清指针再重租**：`ensure_attached()` / `_require_session()` 检测到 stale 时先
+   `_detach_unlocked(discard=True)`，再走正常的租借路径；`_attach_unlocked()` 把
+   `open_clean_session → _ensure_dirs → _replay_uploads` 包进同一个 try，任一步失败都
+   丢弃租约，绝不留下"已附着但目录没建/文件没重放"的半状态。
+3. **所有容器操作都刷新心跳**：不再只有 `execute` 调 `pool.touch`；`list_files`、
+   `sync_uploads`、`upload`、`remove_upload` 都算"还在用"，避免只做 Q&A 的会话被
+   watchdog 误杀。
+4. **list_files 自愈一次**：遇到 `SandboxUnavailable` / Docker 异常时 `_recover()` 后
+   重试一次；仍失败就抛 `SandboxUnavailable`，由工具层转成模型可读文本。
+5. **工具不把异常抛给模型**：`list_data_files` 捕获 `SandboxUnavailable` 并返回说明；
+   同时把 `session.uploads` 里宿主副本已丢的条目列给模型，让它明确告诉用户重新上传。
+6. **文件可用性以宿主副本为准**：`StagedFile.available = host_path.is_file()`。
+   `restore_uploads` 对缺失副本保留登记（标记不可用），`attachment_note` 与容器重放
+   跳过它们；`/files` 返回 `available`，前端据此显示"已丢失，请重新上传"。
+7. **错误分类先认容器**：`explain_model_error` 在匹配 `"404"` 之前先识别
+   `docker.*` 异常 / `http+docker://` / `No such container`，返回容器侧提示；
+   真正的模型 404 分支不变。
+
+**代价**：
+
+- 每次容器操作多一次 `is_live` 检查（持池锁的 O(1) 查询）。
+- 重新租容器会丢失 Python 变量（既有语义，首次执行会显式提示模型）。
+- 宿主副本真的丢失时无法自动恢复，只能提示用户重新上传；这是磁盘层的既有边界
+  （ADR-021 / README §12：`data/` 不按租户隔离）。
+
+**否决**：
+
+- 切会话就预租容器：违背"建会话/切会话不碰 Docker"的懒租设计，池容量会被标签页耗尽。
+- 把上传字节写进 `state.json`：文件本来就在宿主 `data/`，复制一份只会让历史膨胀。
+- watchdog 回调运行时：池不应该认识会话对象；用 `lease.dead` + `is_live` 更简单。
+- 继续把 Docker 404 当模型错误：排查方向完全错误，且会把用户引向无关的配置项。
+
+**验证**：`tests/test_pool_unit.py`（`is_live` / `reap_stale`）、
+`tests/test_runtime_lease.py`（死租约重租、`list_files` 自愈、attach 失败丢弃）、
+`tests/test_session_lazy.py`（缺失宿主副本不阻塞、重传替换）、
+`tests/test_file_tools.py`（工具容错与失效提示）、`tests/test_config_errors.py`
+（容器 404 不再误判）、`tests/test_server_api.py`（`/files` 的 `available`）。

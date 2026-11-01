@@ -20,6 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from docker.errors import NotFound
 from llm_sandbox.const import SandboxBackend
 from llm_sandbox.pool import (
     ExhaustionStrategy,
@@ -345,6 +346,18 @@ class LeasePool:
         lease.use_count += 1
         lease.touch()
 
+    def is_live(self, lease: Lease | None) -> bool:
+        """租约是否仍然有效：未被 watchdog 标记死亡，且仍在池的租约表里。
+
+        运行时的 ``attached`` 用它判断容器是否还归自己：watchdog 销毁容器后
+        只会把 lease 从 ``_live`` 摘掉，不会回调运行时，所以不能只看
+        ``_session is not None``。
+        """
+        if lease is None:
+            return False
+        with self._lock:
+            return not lease.dead and self._live.get(lease.token) is lease
+
     def _destroy(self, lease: Lease) -> None:
         pool = self._pool
         if pool is None:
@@ -353,10 +366,15 @@ class LeasePool:
             with pool._lock:
                 pool._destroy_container(lease.pooled)
             logger.warning("容器 %s 已销毁（脏租约）", lease.short_id)
+        except NotFound:
+            # 容器已被 watchdog / 外部 docker rm 删掉：这不是错误，别再打整段 traceback
+            logger.info("容器 %s 已不存在，无需销毁", lease.short_id)
         except Exception:  # noqa: BLE001
             logger.warning("销毁容器 %s 失败，尝试强制删除", lease.short_id, exc_info=True)
             try:
                 lease.pooled.container.remove(force=True)
+            except NotFound:
+                logger.info("容器 %s 已不存在，无需强制删除", lease.short_id)
             except Exception:  # noqa: BLE001
                 logger.warning("强制删除容器 %s 也失败", lease.short_id, exc_info=True)
 
@@ -407,19 +425,28 @@ class LeasePool:
         return base
 
     # ------------------------------------------------------------------ 后台
+    def reap_stale(self, *, now: float | None = None) -> int:
+        """回收"拿着容器但长时间没有心跳"的租约，返回回收数量。
+
+        心跳由运行时在所有容器操作上刷新（执行、列文件、同步上传…），所以这里
+        只处理真正卡死的租约。抽成独立方法是为了让单测不需要真的等 10 分钟。
+        """
+        threshold = max(self._settings.lease_idle_ttl_s, self._settings.cell_timeout_s * 3)
+        current = time.time() if now is None else now
+        with self._lock:
+            stale = [item for item in self._live.values() if current - item.last_active > threshold]
+        for lease in stale:
+            logger.warning(
+                "租约 %s（容器 %s）超过 %ds 无心跳，强制回收",
+                lease.token[:8],
+                lease.short_id,
+                threshold,
+            )
+            lease.dead = True
+            self.release(lease, discard=True)
+        return len(stale)
+
     def _watchdog_loop(self) -> None:
         """回收"拿着容器但长时间没有心跳"的租约（线程死亡 / 轮次卡死）。"""
         while not self._shutdown.wait(_WATCHDOG_INTERVAL_S):
-            threshold = max(self._settings.lease_idle_ttl_s, self._settings.cell_timeout_s * 3)
-            now = time.time()
-            with self._lock:
-                stale = [item for item in self._live.values() if now - item.last_active > threshold]
-            for lease in stale:
-                logger.warning(
-                    "租约 %s（容器 %s）超过 %ds 无心跳，强制回收",
-                    lease.token[:8],
-                    lease.short_id,
-                    threshold,
-                )
-                lease.dead = True
-                self.release(lease, discard=True)
+            self.reap_stale()

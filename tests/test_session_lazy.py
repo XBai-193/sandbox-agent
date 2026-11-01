@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from sandbox_agent.config import Settings
+from sandbox_agent.ingest import StagedFile
 from sandbox_agent.sandbox.pool import LeasePool
 from sandbox_agent.session import Session
 from tests.fakes import FakeContainerSession, FakePool
@@ -143,5 +144,56 @@ def test_drop_upload_removes_container_copy_and_stops_replay(
 
         # 已经不在清单里，再删是 False 而不是抛错
         assert session.drop_upload("a.csv") is False
+    finally:
+        session.close()
+
+
+def test_missing_host_upload_does_not_block_runtime(
+    settings: Settings,
+    lease_pool: LeasePool,
+    opened: list[FakeContainerSession],
+) -> None:
+    """宿主副本丢失只让登记失效，不影响容器租借与后续分析。"""
+    session = Session.create(settings, pool=lease_pool)
+    gone = settings.data_dir / "gone.csv"
+    session.uploads["gone.csv"] = StagedFile(
+        host_path=gone,
+        name="gone.csv",
+        size_bytes=3,
+        sha256="0" * 64,
+        suffix=".csv",
+    )
+    try:
+        assert session.ensure_runtime() is True
+        assert session.runtime.attached is True
+        assert [dst for _src, dst in opened[-1].copied] == []
+        assert session.runtime.missing_uploads == frozenset({"gone.csv"})
+        assert session.attachment_note() == ""
+    finally:
+        session.close()
+
+
+def test_reupload_replaces_missing_entry(
+    settings: Settings,
+    lease_pool: LeasePool,
+    opened: list[FakeContainerSession],
+    tmp_path: Path,
+) -> None:
+    """同名文件重新上传后，失效条目应被可用副本替换，而不是留下两个 chip。"""
+    session = Session.create(settings, pool=lease_pool)
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    session.uploads["a.csv"] = StagedFile(
+        host_path=settings.data_dir / "a.csv",
+        name="a.csv",
+        size_bytes=0,
+        sha256="",
+        suffix=".csv",
+    )
+    try:
+        staged = session.upload(_write(tmp_path, "a.csv", "x\n1\n"))
+        assert staged.name == "a.csv"
+        assert list(session.uploads) == ["a.csv"]
+        assert session.uploads["a.csv"].available is True
+        assert "a.csv" in session.attachment_note()
     finally:
         session.close()

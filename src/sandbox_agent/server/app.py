@@ -480,7 +480,13 @@ def create_app(
         ensure_owner(request, session_id)
         web_session = resolve(session_id)
         files = [
-            {"name": item.name, "size": item.size_bytes, "size_human": item.size_human}
+            {
+                "name": item.name,
+                "size": item.size_bytes,
+                "size_human": item.size_human,
+                # 宿主耐久副本是否存在；容器副本丢了会在下次使用时自动重放
+                "available": item.available,
+            }
             for item in web_session.session.uploads.values()
         ]
         return {"files": files, "artifacts": _list_artifacts(web_session, session_id)}

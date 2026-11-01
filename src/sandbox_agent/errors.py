@@ -11,6 +11,20 @@ def explain_model_error(exc: BaseException) -> str | None:
     message = str(exc)
     lowered = message.lower()
 
+    # 容器/Docker 错误必须先于 "404" 判断：docker.errors.NotFound 的文本同样以
+    # "404 Client Error ..." 开头，误判成模型名/网关错误会把排查方向带偏。
+    if (
+        type(exc).__module__.startswith("docker.")
+        or "http+docker://" in message
+        or "no such container" in lowered
+    ):
+        return (
+            "沙箱容器已失效（可能被回收或外部删除），系统会在下次使用时自动重建并重放"
+            "已上传文件；若持续失败，请检查 Docker 与 /api/health 的 pool 指标。"
+        )
+    if "cannot connect to the docker daemon" in lowered or "error while fetching server api" in lowered:
+        return "连不上 Docker：确认 Docker Desktop 已启动，或检查 DOCKER_HOST 是否指向正确的端点。"
+
     if "maximum context length" in lowered or "context length" in lowered:
         return (
             "输入 + 输出超出了模型上下文。最常见原因：SANDBOX_AGENT_MAX_TOKENS 设得过大——"

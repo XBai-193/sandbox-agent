@@ -37,6 +37,8 @@ export interface FileItem {
   name: string
   size: number
   size_human: string
+  /** 宿主耐久副本是否存在；false 时容器里也不会再有，需要重新上传 */
+  available?: boolean
 }
 
 export interface ArtifactItem {

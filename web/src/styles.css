@@ -978,6 +978,20 @@ button {
   color: var(--muted);
 }
 
+.attach-chip.missing {
+  border-color: var(--warn);
+}
+
+.attach-chip.missing .attach-icon {
+  color: var(--warn);
+}
+
+.attach-missing {
+  flex: none;
+  color: var(--warn);
+  font-size: 10.5px;
+}
+
 .attach-icon {
   width: 13px;
   height: 13px;
