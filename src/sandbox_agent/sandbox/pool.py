@@ -53,6 +53,12 @@ class LeaseTimeout(PoolUnavailable):
     """排队超时：池满且等待超过上限。"""
 
 
+#: 容器内的执行用户。镜像 ``docker/Dockerfile`` 里 useradd 出来的账号（uid 1000）。
+#: 上游 llm-sandbox 建容器时硬编码 ``"user": "root"``，紧接着 ``container_config.update(runtime_configs)``，
+#: 所以这里传的值会覆盖它——不需要改上游源码，也不需要子类化。
+CONTAINER_USER = "sandbox"
+
+
 def runtime_configs(
     settings: Settings,
     *,
@@ -61,9 +67,10 @@ def runtime_configs(
 ) -> dict[str, Any]:
     """交给 Docker SDK 的硬约束。这是真正的隔离边界，池容器与会话容器必须一致。
 
-    关于 ``DAC_OVERRIDE``：llm-sandbox 的 Docker 后端把容器用户硬编码为 root
-    （``docker.py`` 里 ``"user": "root"``），而镜像里的工作目录属于 uid 1000。
-    丢弃全部 capability 后，root 也无法写入这些目录，交互式内核起不来。
+    关于执行身份：上游把容器用户硬编码为 root，这里覆盖成镜像里的非 root 账号。
+    切到 uid 1000 后 ``cap_drop: ALL`` 就够用了，不再需要 ``DAC_OVERRIDE`` 去绕过
+    属主为 uid 1000 的目录权限位（ADR-005 的前提随之失效，见 ADR-027）。
+    配套改动：上传文件放宽到 0644、runner 脚本由容器用户自己写（见 runtime/kernel）。
     """
     labels = {"sandbox-agent": "runtime"}
     if pooled:
@@ -72,11 +79,11 @@ def runtime_configs(
         # 每个进程一个实例号：退出时按它清扫本进程创建的容器，不会误伤同机其他实例
         labels["sandbox-agent.instance"] = instance_id
     return {
+        "user": CONTAINER_USER,
         "network_mode": settings.network_mode,
         "mem_limit": settings.mem_limit,
         "pids_limit": settings.pids_limit,
         "cap_drop": ["ALL"],
-        "cap_add": ["DAC_OVERRIDE"],
         "security_opt": ["no-new-privileges:true"],
         # 注：不用 read_only=True——Docker 的 archive API 会拒绝向只读根写入，
         # 而 llm-sandbox 用 put_archive 往 /sandbox/data 传文件（即使该路径是 tmpfs）。

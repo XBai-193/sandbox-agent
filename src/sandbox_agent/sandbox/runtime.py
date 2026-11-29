@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import logging
 import re
 import shlex
@@ -58,6 +59,22 @@ EXIT_BLOCKED = 126
 
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".svg"}
+
+
+def _relax_permissions(host_path: Path) -> None:
+    """把待上传文件放宽到 0644。
+
+    ``copy_to_runtime`` 走 ``put_archive``：tar 成员的权限位取自宿主文件，容器里的
+    属主却是 root。容器以非 root 账号运行时，宿主侧 0600（Linux 上 ``umask 077``、
+    ``NamedTemporaryFile`` 默认值）会表现为"文件在容器里但读不到"。这里统一补上读位；
+    只按位 OR，不覆盖已有权限（技能脚本若带可执行位也不会被抹掉）。
+    """
+    try:
+        mode = host_path.stat().st_mode & 0o777
+    except OSError:  # pragma: no cover - 权限位异常不该阻断上传
+        return
+    with contextlib.suppress(OSError):  # pragma: no cover - Windows 上只切只读位
+        host_path.chmod(mode | 0o444)
 
 # 容器侧 emit() 打印的登记行；宿主据此拿到"名字 → 值"的确定映射
 EMIT_PREFIX = "@@EMIT@@"
@@ -418,7 +435,7 @@ class SandboxRuntime:
         """拷贝 + 字节数校验 + 记账。调用方必须持有锁且已有会话。"""
         assert self._session is not None
         try:
-            self._session.copy_to_runtime(str(host_path), remote)
+            self._copy_to_runtime(host_path, remote)
             stat = self._session.execute_command(f"stat -c %s {shlex.quote(remote)}")
         except (SandboxError, DockerException) as exc:
             raise SandboxUnavailable(f"上传失败：{exc}") from exc
@@ -430,6 +447,16 @@ class SandboxRuntime:
             raise SandboxUnavailable(msg)
         self._uploaded[remote] = host_path
         return expected
+
+    def _copy_to_runtime(self, host_path: Path, remote: str) -> None:
+        """统一入口：先把宿主任主权限放宽，再交给上游的 ``put_archive``。
+
+        容器内执行用户是 uid 1000，而 ``put_archive`` 落盘的属主是 root、权限位来自
+        tar 成员——不放宽的话，Linux 宿主上读不读得到取决于部署机的 umask。
+        """
+        assert self._session is not None
+        _relax_permissions(host_path)
+        self._session.copy_to_runtime(str(host_path), remote)
 
     def sync_uploads(self, uploads: dict[str, StagedFile] | None = None) -> list[str]:
         """把会话登记过、但还没进容器的文件补齐（幂等）。
@@ -539,7 +566,7 @@ class SandboxRuntime:
             synced: list[str] = []
             for host, remote, fingerprint in pending:
                 try:
-                    self._session.copy_to_runtime(str(host), remote)
+                    self._copy_to_runtime(host, remote)
                 except Exception as exc:  # noqa: BLE001 - 单个文件失败不该让整轮不可用
                     logger.warning("同步技能文件失败 %s: %s", remote, exc)
                     self._tracer.event("skill_sync_failed", remote=remote, error=repr(exc))
@@ -566,7 +593,7 @@ class SandboxRuntime:
         if self._upload_source is None:
             for remote, host in list(self._uploaded.items()):
                 try:
-                    self._session.copy_to_runtime(str(host), remote)
+                    self._copy_to_runtime(host, remote)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("重放上传文件失败 %s: %s", remote, exc)
                     self._tracer.event("replay_failed", remote=remote, error=repr(exc))
@@ -579,7 +606,7 @@ class SandboxRuntime:
                     self._tracer.event("replay_missing", name=name)
                     continue
                 try:
-                    self._session.copy_to_runtime(str(staged.host_path), remote)
+                    self._copy_to_runtime(staged.host_path, remote)
                     self._uploaded[remote] = staged.host_path
                     self._missing_uploads.discard(name)
                 except Exception as exc:  # noqa: BLE001

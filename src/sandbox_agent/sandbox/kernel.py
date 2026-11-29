@@ -12,11 +12,13 @@
 
 from __future__ import annotations
 
+import base64
 import shlex
 import time
 
 from llm_sandbox import InteractiveSandboxSession
 from llm_sandbox.exceptions import ContainerError
+from llm_sandbox.interactive import _INTERACTIVE_RUNNER_SCRIPT
 
 from ..config import Settings
 
@@ -78,6 +80,37 @@ class CleanKernelSession(InteractiveSandboxSession):
         容器是否还健康由 ``SandboxRuntime._probe()`` 判断。
         """
         self._interrupt_runner()
+
+    def _upload_runner_script(self) -> None:
+        """以**容器用户**的身份写 runner 脚本，而不是走 ``put_archive``。
+
+        上游 ``interactive.py`` 的实现是 ``NamedTemporaryFile(delete=False)`` + ``copy_to_runtime``：
+        宿主临时文件在 POSIX 上是 0600，tar 成员把权限位带进容器，而 ``put_archive`` 又由
+        dockerd 以 root 解包——落盘就成了 root 属主 + 0600。容器改成非 root 账号后，
+        uid 1000 既读不到也 chown 不了（``cap_drop: ALL``），内核会以
+        ``Failed to start interactive runtime`` 告终。
+
+        这里改由容器用户自己执行 python 写文件：属主与权限天然一致，且不依赖任何
+        上游的私有 helper。脚本正文来自上游常量，属于可信内容；用 base64 传递是为了
+        避免引号/换行在 shell 里被二次解释。
+        """
+        encoded = base64.b64encode(_INTERACTIVE_RUNNER_SCRIPT.encode("utf-8")).decode("ascii")
+        writer = (
+            "import base64,os,sys\n"
+            "path = sys.argv[1]\n"
+            "open(path, 'wb').write(base64.b64decode(sys.argv[2]))\n"
+            "os.chmod(path, 0o644)\n"
+        )
+        script = (
+            f"mkdir -p {shlex.quote(self._channel_dir)} && "
+            f"{shlex.quote(self._python_exec_path)} -c {shlex.quote(writer)} "
+            f"{shlex.quote(self._runner_script_path)} {shlex.quote(encoded)}"
+        )
+        # llm-sandbox 的 execute_command 不做 shell 解析，`&&` 必须交给 sh 自己处理。
+        result = self.execute_command(f"/bin/sh -c {shlex.quote(script)}")
+        if result.exit_code:
+            detail = (result.stderr or result.stdout or "").strip()[:300]
+            raise ContainerError(f"写入交互内核脚本失败：{detail}")
 
     def _reset_container(self) -> None:
         self._restart_container()

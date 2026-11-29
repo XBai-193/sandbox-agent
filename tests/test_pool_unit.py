@@ -12,7 +12,7 @@ import time
 import pytest
 
 from sandbox_agent.config import Settings
-from sandbox_agent.sandbox.pool import LeasePool, LeaseTimeout
+from sandbox_agent.sandbox.pool import CONTAINER_USER, LeasePool, LeaseTimeout, runtime_configs
 from tests.fakes import FakePool
 
 
@@ -171,6 +171,23 @@ def test_version_guard_rejects_incompatible_upstream(settings: Settings) -> None
     with pytest.raises(Exception) as excinfo:
         pool.acquire("s1", timeout_s=0)
     assert "不兼容" in str(excinfo.value)
+
+
+def test_runtime_configs_runs_as_non_root(settings: Settings) -> None:
+    """容器内用户必须是镜像里的非 root 账号。
+
+    上游建容器时硬编码 ``"user": "root"``，我们靠 ``runtime_configs`` 覆盖；
+    这条断言是配置快照——删掉 ``user`` 或把 ``DAC_OVERRIDE`` 加回来都会当场红。
+    """
+    cfg = runtime_configs(settings, pooled=True, instance_id="abc123")
+    assert cfg["user"] == CONTAINER_USER == "sandbox"
+    assert cfg["cap_drop"] == ["ALL"]
+    assert "DAC_OVERRIDE" not in cfg.get("cap_add", [])
+    assert cfg["security_opt"] == ["no-new-privileges:true"]
+    assert cfg["network_mode"] == settings.network_mode
+    assert cfg["mem_limit"] == settings.mem_limit
+    assert cfg["pids_limit"] == settings.pids_limit
+    assert cfg["labels"]["sandbox-agent.instance"] == "abc123"
 
 
 def test_close_marks_pool_closed(settings: Settings, fake_pool: FakePool) -> None:
