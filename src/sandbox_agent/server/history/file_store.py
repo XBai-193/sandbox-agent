@@ -16,6 +16,7 @@ from typing import Any
 
 from langchain_core.messages import BaseMessage
 
+from ...paths import find_session_dir, session_dir_in
 from .. import store
 from .base import SessionRow, Transcript
 
@@ -30,12 +31,13 @@ class FileHistoryStore:
 
     # ------------------------------------------------------------------ 元信息
     def _dir(self, session_id: str) -> Path:
-        return self._workspace / session_id
+        """已存在就找回原目录（含旧平铺布局），否则用旧默认路径（只读场景）。"""
+        return find_session_dir(self._workspace, session_id) or (self._workspace / session_id)
 
     def create_session(self, session_id: str, owner: str | None = None) -> None:
         # 目录在 Session.create 里建；这里无事可做——但归属必须当场落盘，
         # 否则重启后在"首次提问/上传"之前归属就丢了（ADR-024）
-        directory = self._dir(session_id)
+        directory = session_dir_in(self._workspace, session_id, owner)
         directory.mkdir(parents=True, exist_ok=True)
         if owner is not None:
             store.write_state(directory, owner=owner)

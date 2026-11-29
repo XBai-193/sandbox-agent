@@ -1279,3 +1279,63 @@ test_health_is_minimal`/`test_health_detail_reports_runtime`；`tests/test_serve
 - 对账：`tests/test_instances.py::test_reconcile_state_*`（累加与并发）、
   `tests/test_server_metrics.py::test_metrics_include_reconcile_counters`；真机停掉测试实例
   8011 后，其残留池容器在后续对账中回收，审计日志的累计计数与回收数一致。
+
+---
+
+## ADR-032 宿主目录按用户分桶：`workspace/<owner_key>/<sid>` 与 `data/<owner_key>/<file>`
+
+### 背景
+
+规范 §7.1 把"宿主目录键 MUST 含 `user_id`"列进四层身份叠加，本仓此前只做了三层：
+鉴权中间件、会话归属 404、容器内 uid 1000，而宿主侧目录键仍是 `session_id`：
+
+- 会话目录 `workspace/<sid>`（`session.py:71`）；
+- 上传副本 `data/<name>`（`session.py:148`，ADR-021 的"共享去重"设计）。
+
+登录一开，两个用户的目录在同一层，任何一处路径拼接疏漏都可能越界；`data/` 共享
+还会通过"同名同内容不重复落盘"泄漏一比特信息（对方已经传过这个文件），
+一份副本也能挤占其他租户的磁盘。这是 gap-analysis 里最后一条命中的反模式（#36）。
+
+### 决策
+
+1. 新增 `src/sandbox_agent/paths.py` 作为宿主路径的唯一算法来源：
+   `owner_key(owner)` = 清洗后的用户名（非法字符替换、截 40 字符）+ 用户名 sha256 前 8 位；
+   `None`/空串统一 `local`。桶名可读、可复现、不会因清洗撞名。
+2. 新会话目录建到 `workspace/<owner_key>/<sid>/`；新上传落 `data/<owner_key>/`；
+   登录开启时按 `WebSession.owner` 取桶，关闭时 `local/`。
+3. **旧平铺布局仍可读**：`find_session_dir()` 先找桶内、再退回 `workspace/<sid>`；
+   `Session.restore_uploads()` 在桶内找不到时兜底读旧 `data/<name>`。因此升级不强制迁移，
+   老会话点开即用。
+4. `--migrate-owners`（默认预演、`--yes` 真搬）：按 `state.json.owner` 把旧平铺会话目录
+   搬进对应用户桶，目标已存在则跳过（幂等）；启动时发现旧平铺目录打 warning 提示。
+5. 失败/并发路径同步：`store.list_records` 用双布局迭代器；`FileHistoryStore` 的
+   `_dir()` 改成"找到即用"、`create_session` 建到桶内；`app.delete_session` 清掉平铺与
+   桶内同名目录；上传接口的临时目录进用户桶（避免两个用户同名临时目录互见）；
+   `scripts/gc_data.py` 用 `iter_data_files` 双布局遍历。
+6. `Session` 新增 `owner` 字段，`Session.create(..., owner=...)`；`SessionManager` 把
+   owner 传给 `Session` 与 tracer 工厂（PG/双写后端的 trace 路径也按桶解析）。
+7. ADR-005 的前提在 ADR-027 之后已失效；本 ADR 不涉及容器配置。
+
+### 代价
+
+- 目录多一层，排障时 `ls workspace/` 要先看 owner 桶；`--migrate-owners` 与 ADR-029 的
+  升级顺序一样，要求"先停旧进程再迁移"（多进程同时迁移不安全）。
+- **`data/` 旧副本故意不搬**：一份副本可能被多个用户的会话按内容哈希共享，搬进任何一个
+  人的桶都会让其他人读不到；保留旧平铺读取兜底更安全，只有新上传才进桶。
+- Windows 与 POSIX 的路径语义不同，桶名统一 ASCII + 哈希，避免大小写/权限差异。
+- 旧会话的 `state.json` 里记录的文件名不变，URL 里的 sid 不变，前端无需改动。
+
+### 否决
+
+- **强制迁移 + 备份**：升级即搬目录，失败要回滚，代价大于收益；旧布局读取兜底已经够用。
+- **按 `session_id` 哈希分桶**：与用户无关，解决不了多租户可见性问题。
+- **`data/` 也按 owner 复制一份**：同一文件多份副本，去重失效、磁盘翻倍。
+- **把 owner 编进 session_id**：sid 出现在 URL 与日志里，改名即 404，且泄漏用户名结构。
+
+### 验证
+
+- `tests/test_owner_paths.py`：owner_key 路径安全（无 `/`、无 `..`）、两用户同名上传
+  互不可见、旧平铺上传恢复可读、新会话落桶并可找回、迭代器覆盖双布局、迁移预演/真搬/幂等。
+- 既有接口用例同步：`test_server_api.py`（artifacts/缺失副本）、`test_server_auth.py`
+  （owner 落盘位置）、`test_session_lazy.py`（恢复与重传）。
+- 全量：`-m "not pg"` 535 passed / 13 skipped；`-m sandbox` 15 passed / 2 skipped；ruff 全绿。

@@ -23,6 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from sandbox_agent.config import Settings
+from sandbox_agent.paths import iter_data_files
 from sandbox_agent.server.history import make_history_store
 
 
@@ -58,8 +59,9 @@ def main(argv: list[str] | None = None) -> int:
 
     cutoff = time.time() - args.days * 86400
     candidates = []
-    for path in data_dir.iterdir():
-        if not path.is_file() or path.stat().st_mtime >= cutoff:
+    # data/ 现在是 data/<owner_key>/<file>（ADR-032），iter_data_files 同时兼容旧平铺
+    for path in iter_data_files(data_dir):
+        if path.stat().st_mtime >= cutoff:
             continue
         if _sha16(path) in referenced:
             continue
@@ -71,7 +73,8 @@ def main(argv: list[str] | None = None) -> int:
 
     total = sum(path.stat().st_size for path in candidates)
     for path in candidates:
-        print(f"{'删除' if args.delete else '可回收'} {path.name}（{path.stat().st_size / 1024:.1f} KB）")
+        label = path.relative_to(data_dir).as_posix()
+        print(f"{'删除' if args.delete else '可回收'} {label}（{path.stat().st_size / 1024:.1f} KB）")
         if args.delete:
             path.unlink()
     print(f"\n合计 {len(candidates)} 个文件 / {total / 1024 / 1024:.1f} MB")

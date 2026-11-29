@@ -13,7 +13,7 @@
 | 安全隔离                               | 断网、`cap_drop: ALL`、`no-new-privileges`、内存/PID 上限、容器内非 root 用户（uid 1000）、无宿主挂载 |
 | 异常处理                               | 超时/容器失联/内核崩溃分别映射退出码，自动重建并**明确告知状态丢失**                            |
 | 结果回显                               | 结构化文本协议（状态/耗时/stdout/stderr/产物/下一步）                              |
-| 图表与导出                              | 写 `/sandbox/out`，执行后自动回传到 `workspace/<会话>/artifacts/`            |
+| 图表与导出                              | 写 `/sandbox/out`，执行后自动回传到 `workspace/<用户>/<会话>/artifacts/`     |
 | Web 界面                             | Vue 3 + TypeScript + SSE：**答案逐字流式**、**代码边生成边显示**、**可交互图表**、上传与多轮 |
 | 可观测                                | 每次执行落 JSONL（代码正文 + stdout 尾部 + 耗时/退出码/产物），每轮问答单独落 `turn` 事件                    |
 
@@ -198,8 +198,8 @@ sandbox-agent/
 │   └── vite.config.ts        # 开发代理 /api → 8000
 ├── tests/                    # 43 项：单测 + CLI e2e + HTTP/SSE
 ├── evals/                    # 预留：真实模型评估用例
-├── data/                     # 上传文件宿主暂存（含 samples/）
-└── workspace/                # 每会话：trace.jsonl + artifacts/
+├── data/                     # 上传文件宿主暂存（含 samples/；运行时按 data/<owner_key>/ 分桶）
+└── workspace/                # 会话目录：workspace/<owner_key>/<sid>/{state.json,trace.jsonl,artifacts}
 ```
 
 ---
@@ -411,8 +411,9 @@ sandbox-agent-web --port 8000      # 启动时自动建表（pg_setup_on_start�
 - 日常维护脚本（默认都是干跑，加 `--delete` 才动手）：
 
   ```bash
-  python scripts/gc_data.py --days 7            # data/ 里 7 天无人引用的副本
+  python scripts/gc_data.py --days 7            # data/<owner_key>/ 里 7 天无人引用的副本（兼容旧平铺）
   python scripts/prune_orphan_checkpoints.py    # sessions 里已没有的 checkpoint thread
+  uv run sandbox-agent-web --migrate-owners     # 预演把旧 workspace/<sid> 搬进用户桶（--yes 真搬）
   ```
 
 ---
@@ -442,9 +443,15 @@ sandbox-agent-web --port 8000      # 启动时自动建表（pg_setup_on_start�
 运行时会重启容器并清空 `/sandbox/{data,work,out,state}`、`.cache`、`/root`、  
 `/home/sandbox`，但**可写层深处的残留无法逐次证明清白**，多用户场景不要开。
 
-宿主机侧：上传件落在共享的 `data/`（按文件名 + 哈希去重），API 不提供任何  
-"读原件"入口，能读到的只有本会话 `workspace/<sid>/artifacts/` 下的产物。  
-但 `data/` 里混着所有用户的原始文件，磁盘层面并非按租户隔离——见 §12 已知限制。
+宿主机侧：上传件落在 `data/<owner_key>/`（按文件名 + 哈希去重，owner_key 由用户名
+加哈希派生），会话目录在 `workspace/<owner_key>/<sid>/`，因此登录开启时两个用户的
+宿主文件、目录名互不可见（§7.1 / ADR-032）。登录关闭时统一落在 `local/`。
+API 不提供任何"读原件"入口，能读到的只有本会话 `artifacts/` 下的产物。
+
+旧版本留下的平铺目录（`workspace/<sid>`、`data/<name>`）**仍然可读**：查会话目录时会
+先找用户桶再退回平铺，恢复上传清单时也会兜底读旧的 `data/<name>`。要彻底切到新布局，
+跑 `sandbox-agent-web --migrate-owners`（默认预演，`--yes` 真搬；`data/` 里可能被多人
+共享的旧副本不搬，见 §12）。
 
 **HTTP 层可选登录**（`SANDBOX_AGENT_AUTH_ENABLED=1`，§13.5 / ADR-024）：`/api/*` 全部要求  
 有效 cookie，会话按 `owner` 过滤，访问别人的会话返回 404；关闭时行为与加登录之前一致。
@@ -656,7 +663,7 @@ python scripts/sync_workbuddy_skill.py --check    # 只报告差异（返回码 
 
 - **单进程单池**：池是进程内资源，`uvicorn --workers > 1` 会让容量乘上进程数；横向扩展需要会话粘性路由与共享会话存储。容器标签里的实例 id 与 `workspace/.instances/` 心跳同理，只覆盖本机、单进程语义（ADR-029）。
 - **登录默认关闭**：`SANDBOX_AGENT_AUTH_ENABLED=1` 才有账号体系与会话隔离（ADR-024）；关闭时 `/api/sessions/{id}/...` 只校验 id 是否存在，session_id 可枚举，上线前必须加登录与归属校验。开启后有按“用户名 + 客户端 IP”的失败退避与每账号会话/轮次配额，但都是**进程内**计数：多副本各限各的，公网部署仍建议在反代层做全局限速；令牌不支持单次吊销（ADR-024/ADR-029）。
-- **宿主 `data/` 不按租户隔离**：上传件按"文件名 + 哈希"去重后混放在共享目录，API 不暴露读取入口，但同机其他进程可读。多租户部署应改为 `data/<user_id>/` 或对象存储 + 签名 URL。
+- **宿主目录按用户分桶（ADR-032）**：新上传进 `data/<owner_key>/`、新会话进 `workspace/<owner_key>/<sid>/`；旧平铺目录仍可读，用 `sandbox-agent-web --migrate-owners` 迁移（`data/` 里可能被多个用户共享的旧副本故意不搬，避免搬到某个人的桶里让别人读不到）。同机其他进程仍可读宿主磁盘，高合规场景应上对象存储 + 签名 URL。
 - **容器副本是临时的**：租约到期、watchdog 回收或外部删除后，容器里的文件会消失；下次使用会自动重租并从宿主 `data/` 重放已上传文件。若宿主副本也被清理，输入框会标记"已丢失"并提示重新上传（ADR-025）。
 - **容器可写层**：默认一次性容器规避了这一点；若开启 `POOL_REUSE_CONTAINERS=1`，`/tmp` 与 venv 等位置只能靠重启 + 清理，无法证明绝对干净。
 - **历史裁剪不摘要**：超长对话直接丢早期轮次，不做 LLM 摘要（沙箱状态还在，可重算）。
@@ -803,7 +810,7 @@ uv run sandbox-agent-web
 - **账号存储**：`pg_enabled=1` 存 PG `users` 表，否则 `workspace/.users.json`。
   密码是加盐 pbkdf2（20 万次），不存明文。
 - **隔离口径**：会话列表只返回自己的 + 无主老会话（启用登录前创建的）；直接访问别人的
-  session_id 一律 404。宿主 `data/` 暂存目录仍是共享磁盘层（§12）。
+  session_id 一律 404；宿主目录按 `owner_key` 分桶（旧平铺目录仍可读，见 §12）。
 - **登录态**：HttpOnly + SameSite=Lax cookie，默认 7 天（`auth_token_ttl_hours`）；
   HTTPS 反代下开 `auth_cookie_secure=1`。无状态令牌无法单独吊销，换 secret 等于全员下线。
 - **公网部署**：务必关闭注册或加网络白名单——本服务会执行模型写的代码，开放注册等于开放算力。

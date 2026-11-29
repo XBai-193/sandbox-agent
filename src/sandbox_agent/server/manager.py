@@ -22,6 +22,7 @@ from langchain_core.messages import BaseMessage
 
 from ..agent import build_agent
 from ..config import Settings
+from ..paths import session_dir_for
 from ..sandbox.pool import LeasePool
 from ..session import Session, new_session_id
 from . import store
@@ -103,8 +104,12 @@ class SessionManager:
         return metrics()
 
     # ------------------------------------------------------------------ 生命周期
-    def _make_tracer(self, session_id: str) -> Any:
-        return self._tracer_factory(session_id) if self._tracer_factory is not None else None
+    def _make_tracer(self, session_id: str, owner: str | None = None) -> Any:
+        if self._tracer_factory is None:
+            return None
+        # 轨迹要与会话目录同桶（ADR-032）：目录由 paths 统一解析，旧平铺也能找回
+        directory = session_dir_for(self._settings, session_id, owner)
+        return self._tracer_factory(session_id, directory)
 
     def create(self, owner: str | None = None) -> WebSession:
         """只登记会话，不建容器。
@@ -119,7 +124,11 @@ class SessionManager:
         self._store.create_session(session_id, owner)
         started = time.perf_counter()
         session = Session.create(
-            self._settings, session_id, pool=self._pool, tracer=self._make_tracer(session_id)
+            self._settings,
+            session_id,
+            pool=self._pool,
+            owner=owner,
+            tracer=self._make_tracer(session_id, owner),
         )
         web_session = WebSession(
             id=session.session_id,
@@ -208,9 +217,10 @@ class SessionManager:
                 self._settings,
                 session_id,
                 pool=self._pool,
+                owner=row.owner,
                 turn_seq=row.turn_seq,
                 files=row.uploads,
-                tracer=self._make_tracer(session_id),
+                tracer=self._make_tracer(session_id, row.owner),
             )
             # 老会话的上下文在首次对话时才播种进 thread：零额外写，
             # 也避免在没有 agent 的情况下 update_state 撞上 as_node 歧义（ADR-023）

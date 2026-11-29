@@ -17,6 +17,7 @@ from langchain_core.messages import AIMessage, HumanMessage, messages_to_dict
 
 from sandbox_agent.agent import build_agent
 from sandbox_agent.config import Settings
+from sandbox_agent.paths import find_session_dir
 from sandbox_agent.server import store
 from sandbox_agent.server.app import create_app
 from tests.scripted_model import ScriptedChatModel
@@ -187,7 +188,9 @@ def test_created_session_records_owner(client: TestClient, auth_settings: Settin
     created = client.post("/api/sessions")
     assert created.status_code == 200, created.text
     session_id = created.json()["id"]
-    state = store.read_state(auth_settings.workspace_dir / session_id)
+    directory = find_session_dir(auth_settings.workspace_dir, session_id)
+    assert directory is not None, "新会话应落在用户桶里"
+    state = store.read_state(directory)
     assert state is not None
     assert state["owner"] == "alice"
 

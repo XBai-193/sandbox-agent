@@ -16,6 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, HumanMessage
 
+from sandbox_agent import paths
 from sandbox_agent.agent import build_agent
 from sandbox_agent.config import Settings
 from sandbox_agent.server import store
@@ -283,7 +284,7 @@ def test_artifact_is_served(settings: Settings, docker_ready: None) -> None:
 def test_html_artifact_is_forced_to_download(client: TestClient, settings: Settings) -> None:
     """产物里的 HTML 是模型/脚本写的，同源按 text/html 下发等于给了它一段可执行脚本。"""
     session_id = client.post("/api/sessions").json()["id"]
-    artifacts = settings.workspace_dir / session_id / "artifacts"
+    artifacts = paths.workspace_root(settings, None) / session_id / "artifacts"
     artifacts.mkdir(parents=True, exist_ok=True)
     (artifacts / "report.html").write_text("<script>alert(1)</script>", encoding="utf-8")
 
@@ -296,7 +297,7 @@ def test_html_artifact_is_forced_to_download(client: TestClient, settings: Setti
 
 def test_non_html_artifact_keeps_inline_type(client: TestClient, settings: Settings) -> None:
     session_id = client.post("/api/sessions").json()["id"]
-    artifacts = settings.workspace_dir / session_id / "artifacts"
+    artifacts = paths.workspace_root(settings, None) / session_id / "artifacts"
     artifacts.mkdir(parents=True, exist_ok=True)
     (artifacts / "table.csv").write_text("a,b\n1,2\n", encoding="utf-8")
 
@@ -397,7 +398,9 @@ def test_files_endpoint_reports_missing_host_copy(client: TestClient, settings: 
         )
     assert uploaded.status_code == 200, uploaded.text
 
-    body.unlink()
+    # 宿主副本现在落在 data/<owner_key>/ 里（ADR-032），删桶内的那个才叫"宿主副本丢了"
+    for staged_copy in paths.data_root(settings, None).glob("a*.csv"):
+        staged_copy.unlink()
     files = client.get(f"/api/sessions/{session_id}/files").json()["files"]
     assert [item["name"] for item in files] == ["a.csv"]
     assert files[0]["available"] is False

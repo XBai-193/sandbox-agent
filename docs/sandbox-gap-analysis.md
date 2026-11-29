@@ -12,7 +12,7 @@
 
 ## 1. 结论摘要
 
-**一句话**：隔离骨架（断网、丢 cap、无宿主挂载、一次性容器、fail-closed、上传/产物路径校验）已经达标；真正的缺口集中在四处——**容器内进程仍是 root**、**资源五维只落地了内存/PID 两维**、**多用户维度（配额与宿主目录分桶）基本空白**、**回收与可观测是"有实现、没接线、没出口"的半成品**。
+**一句话**：P0 与 P1 的六批改造（非 root、资源五维、配额/health/cleanup、指标、超时收割、对账审计）与 P1-4 宿主目录分桶都已落地并验收（ADR-027～ADR-032）；剩余缺口集中在 **P2：`read_only` 根文件系统解阻、执行结果结构/审计事件体系、多进程容量与宿主目录迁移的收尾**。
 
 ### 1.1 五条 P0
 
@@ -24,7 +24,7 @@
 | P0-4 | `/api/health` 未鉴权却暴露模型/密钥/负载 | `server/auth.py:44-52` 把它列进 `PUBLIC_PATHS`；`server/app.py:364-374` 回 `model/base_url/has_key/sessions/pool` | 公开面只留 `{status}`，详情挪到需登录的 `/api/health/detail`（§3.4） |
 | P0-5 | `--cleanup` 无差别强删**全机**沙箱容器 | `server/app.py:757-771` 只按 `label=sandbox-agent=runtime` 全量 `remove(force=True)`；`pool.py:73` 明明打了 instance 标签却没用 | 活跃实例心跳 + 只删死实例容器 + 默认 dry-run（§3.5） |
 
-> **状态（2026-11-29）**：P0-1 已实施并验收（ADR-027，`b96c1d1`），P0-2 已实施并验收（ADR-028，`f5d6d3f`），P0-3 / P0-4 / P0-5 已实施并验收（ADR-029，`0384b4a`）；P1-1 / P1-5 已实施（ADR-030，见 §3.6 / §3.10）；P1-2 / P1-3 已实施并验收（ADR-031，见 §3.7 / §3.8）。
+> **状态（2026-11-29）**：P0-1 已实施并验收（ADR-027，`b96c1d1`），P0-2 已实施并验收（ADR-028，`f5d6d3f`），P0-3 / P0-4 / P0-5 已实施并验收（ADR-029，`0384b4a`）；P1-1 / P1-5 已实施（ADR-030，见 §3.6 / §3.10）；P1-2 / P1-3 已实施并验收（ADR-031，见 §3.7 / §3.8）；P1-4 已实施并验收（ADR-032，见 §3.9）。
 
 **如果只做一件事**（M1 之前的口径；2026-11-29 已完成）：做 P0-1。因为它直接推翻了 `README.md:13` 安全表里"非 root 镜像"的承诺，而规范 §5.4 把"非 root"列为 MUST；其余 P0 都是"能力缺失"，P0-1 是"承诺与实现不符"。
 
@@ -37,7 +37,7 @@
 | 资源限制 | 内存/CPU/pids/磁盘/时长五维 | 内存/CPU/pids/磁盘四项有硬上限（ADR-028）；时长 = 软超时 + 进程树收割 + 内核硬复位（ADR-031） | 达标 |
 | 生命周期 | 有状态但生命周期有界、一次性资产 | 池 + 租约 + 空闲回收 + 默认一次性（ADR-014） | 达标 |
 | 回收对账 | MUST 周期回收 + 幽灵对账 | 实例心跳 + 启动/5 分钟对账 + 对账审计与累计指标 + `--cleanup` 按实例过滤（ADR-029/ADR-031） | 达标 |
-| 多用户 | 身份链 + 宿主目录按 user_id 分桶 + 归属校验 | 身份链与归属校验有；宿主目录按 `session_id`，`data/` 跨用户共享 | **部分达标** |
+| 多用户 | 身份链 + 宿主目录按 user_id 分桶 + 归属校验 | 身份链 + 会话归属 404；宿主目录按 `owner_key` 分桶（`data/<owner_key>/`、`workspace/<owner_key>/<sid>/`），旧平铺可读并可 `--migrate-owners` 迁移（ADR-032） | 达标 |
 | 容量 | 全局闸 + 每用户配额 + 指标 | 池大小即全局闸；每账号会话/轮次配额（ADR-029）；`/api/metrics` 输出队列/回收/失败计数（ADR-030） | 达标 |
 | 可观测 | 结构化日志 + 审计事件 + 指标 | 结构化日志与指标已补（ADR-030）；对账有累计指标与审计日志（ADR-031）；执行/文件读取的审计事件仍未成体系 | **部分达标** |
 
@@ -45,7 +45,7 @@
 
 ## 2. 对照表
 
-> 60 条逐项判定：**达标 33 / 部分达标 19 / 缺失 5 / 不适用 3**（2026-11-29 随 M1–M5 落地更新）。详述见 §3，达标明细见 §5。
+> 60 条逐项判定：**达标 35 / 部分达标 18 / 缺失 4 / 不适用 3**（2026-11-29 随 M1–M6 落地更新）。详述见 §3，达标明细见 §5。
 
 ### A. 架构原则（规范 §3）
 
@@ -100,8 +100,8 @@
 
 | # | 条款 | 要求 | 本项目现状 | 判定 |
 |---|------|------|-----------|------|
-| 35 | 四层身份叠加 | 身份/执行/宿主目录/产物回流 | 前三层有，宿主目录无 user 维度 | 部分达标 |
-| 36 | 宿主目录按 user_id 分桶 | MUST | `workspace/<session_id>`（`session.py:71`）、`data/<name>` 跨用户共享（`session.py:148`，ADR-021） | **缺失** |
+| 35 | 四层身份叠加 | 身份/执行/宿主目录/产物回流 | 身份 + 执行（容器内 uid 1000）+ 宿主目录（`owner_key` 分桶）+ 产物回流校验四层齐（ADR-027/032） | 达标 |
+| 36 | 宿主目录按 user_id 分桶 | MUST | `paths.py` 统一算桶：`workspace/<owner_key>/<sid>`、`data/<owner_key>/<file>`；旧平铺可读，`--migrate-owners` 迁移（ADR-032） | 达标 |
 | 37 | Local 运行时 opt-in | MUST 显式且声明非边界 | 没有 Local 运行时 | 不适用 |
 | 38 | 会话可见性过滤 | 按身份过滤 | 列表与详情均按 owner 过滤（`manager.list_sessions`、`ensure_owner`） | 达标 |
 
@@ -144,7 +144,7 @@
 
 ### H. 反模式命中（规范 §11）
 
-命中的 1 条：**#36 宿主目录键不含用户**（#13 root 已由 M1/ADR-027 修掉，#50 回收只在登记容器上做已由 M3/ADR-029 修掉，#48 销毁静默失败已由 M4/ADR-030 修掉）。其余 13 条已规避或本仓不存在对应面。
+命中的 0 条：**#36 宿主目录键不含用户**已由 M6/ADR-032 修掉（#13 root 由 M1/ADR-027、#50 回收只在登记容器上做由 M3/ADR-029、#48 销毁静默失败由 M4/ADR-030 修掉）。其余 12 条已规避或本仓不存在对应面。
 
 ---
 
@@ -290,12 +290,18 @@
 
 ### 3.9 P1-4 宿主目录不按用户分桶
 
-- **证据**：`session.py:71`（`workspace/<sid>`）、`session.py:148`（`data/<name>`，ADR-021 共享）、`ingest.py:60-116`（按"文件名+哈希"去重）。
+> **状态（2026-11-29 已实施并验收）**：新增 `paths.py` 统一算桶——`workspace/<owner_key>/<sid>`、
+> `data/<owner_key>/<file>`（登录关闭时 `local/`），会话查找、上传暂存、轨迹路径、删除、gc 全部
+> 走它；旧平铺布局仍可读，`sandbox-agent-web --migrate-owners` 可预演并迁移（ADR-032）。
+> 验证见 `tests/test_owner_paths.py` 与全量 535 passed / `-m sandbox` 15 passed。
+
+- **证据（改动前）**：`session.py:71`（`workspace/<sid>`）、`session.py:148`（`data/<name>`，ADR-021 共享）、`ingest.py:60-116`（按"文件名+哈希"去重）。
 - **条款**：§7.1 四层叠加（宿主目录 MUST 按 `user_id` 分桶）、§11"宿主目录键不含用户"。
 - **影响**：开启登录的多租户部署里，A、B 两个用户的目录在宿主侧同层，任何路径拼接疏漏都可能越界；`data/` 共享还会通过"同名同内容不重复落盘"泄漏一比特信息（这个文件别人已经上传过），以及被其他租户的副本挤占磁盘。
-- **改法**：`workspace/<owner>/<sid>`、`data/<owner>/<name>`（auth 关闭时 `owner="local"`）；`ingest.stage_file` 的去重键加 owner；启动时一次性迁移旧目录（幂等、可 dry-run、先备份）；`DELETE` 与 `gc` 脚本同步。
-- **风险**：迁移出错会丢历史；`state.json`（ADR-022）与 PG 后端（ADR-023）都要同步路径；会话 URL 里 sid 不变。
-- **验证**：两用户交错上传同名文件互不可见；`-m pg` 与文件后端用例全绿。
+- **改法（已落地）**：① `paths.owner_key()` = 清洗后用户名 + 用户名 sha256 前 8 位，既好认又不会撞名；② `Session.create` 新建目录进用户桶，恢复时 `find_session_dir` 先找桶再退回旧平铺；③ `Session.upload` 落 `data/<owner_key>/`，`restore_uploads` 找不到桶内副本时兜底读旧 `data/<name>`；④ 上传接口的临时目录也进用户桶（避免两个用户同名临时目录互见）；⑤ `store.list_records`/`FileHistoryStore`/`app.delete_session`/`gc_data.py` 全部改成"桶 + 旧平铺"双读；⑥ 新增 `--migrate-owners`（默认预演，`--yes` 真搬），按 `state.json.owner` 把旧会话目录搬进桶，目标已存在则跳过（幂等）；启动时若发现旧平铺目录打 warning 提示迁移。
+- **不搬 `data/` 旧副本的理由**：一份副本可能被多个用户的会话按内容哈希共享，搬进任何一个人的桶都会让其他人读不到；保留旧平铺的读取兜底是更安全的选择（新上传才进桶）。
+- **代价**：目录多一层，排障时 `ls workspace/` 要先看 owner 桶；迁移是多进程不安全的（要求先停旧进程再迁移，与 ADR-029 的升级顺序一致）；Windows 上 `Path.is_relative_to`/权限语义与 POSIX 不同，桶名统一用 ASCII+哈希。
+- **验证**：`tests/test_owner_paths.py`（owner_key 路径安全、两人同名上传互不可见、旧平铺恢复可读、桶内目录可找回、迭代器覆盖双布局、迁移预演/真搬/幂等）；既有 `test_server_api.py`/`test_server_auth.py`/`test_session_lazy.py` 同步改为按桶断言；全量 `-m "not pg"` 535 passed / 13 skipped，`-m sandbox` 15 passed / 2 skipped。
 
 ### 3.10 P1-5 销毁失败静默
 
@@ -357,7 +363,7 @@
 | M3 | P0-4 / P0-3 / P0-5（**已实施并验收**） | 无（互不依赖，可并行） | `app.py`、`auth.py`、`manager.py`、`config.py`、新增 `server/instances.py` | ✅ 单测 `test_instances.py`/`test_sessions_quota.py` + health/detail 与登录退避用例；A/B 实例手工验证见 §7 #8（2026-11-29） |
 | M4 | P1-1 / P1-5（**已实施**） | M3 的配额字段 | `pool.py`、`app.py`、`manager.py`、新增 `server/metrics.py` | ✅ 格式/指标/计数单测（`test_server_metrics.py`、`test_pool_unit.py`）+ `/api/metrics` 鉴权用例（2026-11-29） |
 | M5 | P1-2 / P1-3（**已实施并验收**） | M3 的实例登记 | `kernel.py`、`runtime.py`、`server/instances.py`、`server/metrics.py`、`server/app.py` | ✅ `-m sandbox` 15 passed / 2 skipped + 真机：对账回收死实例容器并记累计计数、超时后进程树无残留且变量保留、卡死内核硬复位后可用（2026-11-29） |
-| M6 | P1-4（宿主目录分桶）/ P2-1(b) / P2-3 | M3 | `session.py`、`ingest.py`、迁移脚本、`runtime.py`、trace 模型 | 目录迁移 dry-run + 两用户交错上传互不可见；P2-1(a) 单独立项 |
+| M6 | P1-4 宿主目录分桶（**已实施并验收**）/ P2-1(b) / P2-3 | M3 | `paths.py`、`session.py`、`server/{store,app,file_store,migrate}.py`、`scripts/gc_data.py` | ✅ `test_owner_paths.py`（桶隔离/旧平铺兼容/迁移幂等）+ 535 passed / 15 sandbox（2026-11-29）；P2-1(a) 单独立项 |
 
 - **M1 必须单独一个 PR**：切用户会同时改动上传、技能同步、内核启动三条链路，混在别的改造里出问题无法二分。
 - 每个 PR 都按 `AGENTS.md` 的验证清单跑：`ruff check .`、默认 474 个用例、涉及沙箱层补 `-m sandbox`、涉及技能 `tests/test_skills.py`。
@@ -366,7 +372,7 @@
 
 ---
 
-## 5. 已达标项（33 条，即 §2 中判为"达标"的行）
+## 5. 已达标项（35 条，即 §2 中判为"达标"的行）
 
 - **隔离骨架**：`network_mode=none`（`config.py:115`、`pool.py:75`）、`cap_drop: ALL`（`pool.py:78`）、`no-new-privileges`（`pool.py:80`）、`init=True`（`pool.py:85`）、无宿主挂载、`pids_limit=256`（`pool.py:77`）。
 - **执行身份与资源五维**：容器内 `user: sandbox`（uid 1000，ADR-027）、`nano_cpus`/`memswap_limit`/`pids_limit`、`/sandbox/{data,work,out}` 三个 tmpfs（含 `mode=1777`）与 `ulimits` fsize/nofile（ADR-028）。
@@ -379,6 +385,7 @@
 - **运维边界（ADR-029）**：`/api/health` 只回存活状态、细节进需登录的 `/api/health/detail`；`--cleanup` 默认 dry-run 且按实例心跳过滤（`server/instances.py`）；每账号会话/轮次配额（`manager.py` `try_begin_turn`/`end_turn`）；登录失败按 用户名+IP 退避，429 + `Retry-After`（`auth.LoginThrottle`）。
 - **可观测性（ADR-030）**：`/api/metrics` 输出 Prometheus 文本（手写、无依赖），覆盖会话/池/排队/取用/回收/销毁失败与「最近一次销毁错误」；销毁失败进重试队列而非静默丢弃；`/api/health/detail` 带 `pool_counters`。
 - **超时三段式与对账审计（ADR-031）**：超时先发 dash 兼容的 `kill -INT`（上游 `-SIGINT` 在 dash 下静默失败，且我们给 runner 正文加了恢复 SIGINT 默认处理的前导），再用 `/proc` 扫 runner 后代 TERM→KILL；中断后探活 3s 仍无响应才 `reset_kernel()` 硬复位内核（不 restart 容器，变量仅在硬复位这一极端场景丢失）。对账结果累加为 `/api/metrics` 的 `sandbox_reconcile_rounds_total`、`sandbox_ghosts_reclaimed_total{kind="dead_instance"|"unlabeled"}`、`sandbox_reconcile_failed_total`，并写「启动/周期对账审计」日志。
+- **宿主目录按用户分桶（ADR-032）**：`paths.py` 统一算桶，`workspace/<owner_key>/<sid>/` 与 `data/<owner_key>/<file>` 隔离多用户；旧平铺可读、`--migrate-owners` 幂等迁移；上传临时目录也进桶；`gc_data.py` 双布局遍历。
 - **静态审查定位正确**：`policy.py` 明确 advisory、语法错误放行、ADR-004 声明"不是安全边界"，与规范 §5.5 一致。
 - **日志**：服务进程日志统一走 `logger`（`--log-file`/`--log-level`）；`print` 只出现在两处非请求路径的 CLI/注入代码——`--cleanup` 的终端输出（`app.py:795-798`）、emit bootstrap 的容器内代码（`kernel.py:39`），另有 `server/history/backfill.py` 的迁移脚本输出。
 
@@ -420,4 +427,4 @@
 - **版本固定**：判定基于 `llm-sandbox==0.3.46`（`pyproject.toml` 已锁）。升级上游时，`docker.py:383-384` 的 `user` 覆盖行为、`interactive.py:308-317` 的 runner 写入方式、`core/mixins.py:210-265` 的 tar 过滤都可能变——**升级必须重跑 §7 第 1、2、7 项**。
 - **行号会漂移**：证据以"文件 + 函数名/常量名"为准，行号是本次快照；用 `rg 'def runtime_configs' src/` 之类定位后再读。
 - **复跑**：`uv run ruff check .` → `uv run pytest -q -m "not sandbox and not pg"` → `uv run pytest -q -m sandbox`（需镜像 `sandbox-agent-runtime:py313`）。
-- **计数口径**：§2 的 60 条判定（2026-11-29 随 M1–M5 更新 = 达标 33 / 部分达标 19 / 缺失 5 / 不适用 3；"待实测"不是现状判定，只在 §7 列。
+- **计数口径**：§2 的 60 条判定（2026-11-29 随 M1–M6 更新 = 达标 35 / 部分达标 18 / 缺失 4 / 不适用 3；"待实测"不是现状判定，只在 §7 列。

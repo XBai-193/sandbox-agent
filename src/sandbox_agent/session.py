@@ -20,6 +20,7 @@ from langchain_core.messages import BaseMessage
 
 from .config import Settings
 from .ingest import StagedFile, safe_name, stage_file
+from .paths import data_root, session_dir_for
 from .sandbox.pool import LeasePool, LeaseTimeout
 from .sandbox.runtime import SandboxRuntime, SandboxUnavailable
 from .trace import Tracer, TraceSink
@@ -35,6 +36,8 @@ class Session:
     tracer: TraceSink
     runtime: SandboxRuntime
     pool: LeasePool | None = None
+    # 会话归属：宿主目录（workspace/ 与 data/）按它分桶；登录关闭时是 None
+    owner: str | None = None
     uploads: dict[str, StagedFile] = field(default_factory=dict)
     # 已经 pin 过的技能：同一会话不重复注入正文，否则历史会被技能全文撑爆
     pinned_skills: set[str] = field(default_factory=set)
@@ -56,6 +59,7 @@ class Session:
         session_id: str | None = None,
         *,
         pool: LeasePool | None = None,
+        owner: str | None = None,
         turn_seq: int = 0,
         files: list[dict[str, Any]] | None = None,
         tracer: TraceSink | None = None,
@@ -64,11 +68,13 @@ class Session:
 
         ``session_id`` + ``turn_seq`` + ``files`` 用于**恢复**一个落盘会话：目录已存在时
         ``mkdir(exist_ok=True)`` 直接复用，轮次接着旧的编号往下走。
+        ``owner`` 决定宿主目录分桶（``workspace/<owner>/<sid>``、``data/<owner>/``）；
+        恢复旧平铺会话时 ``session_dir_for`` 会找回原目录，不强制搬家（ADR-032）。
         ``tracer`` 可注入 PG 实现；不传则写 ``workspace/<id>/trace.jsonl``。
         """
         settings.ensure_dirs()
         sid = session_id or f"{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
-        directory = settings.workspace_dir / sid
+        directory = session_dir_for(settings, sid, owner)
         directory.mkdir(parents=True, exist_ok=True)
         sink = tracer if tracer is not None else Tracer(directory / "trace.jsonl", sid)
         runtime = SandboxRuntime(settings, directory, sink, pool=pool)
@@ -79,6 +85,7 @@ class Session:
             tracer=sink,
             runtime=runtime,
             pool=pool,
+            owner=owner,
         )
         session.turn_seq = turn_seq
         session.thread_id = sid
@@ -145,9 +152,14 @@ class Session:
             name = str(item.get("name") or "")
             if not name or name in self.uploads:
                 continue
-            host = self.settings.data_dir / name
+            host = data_root(self.settings, self.owner) / name
             if not host.is_file():
-                logger.warning("会话 %s 的文件已不在 data/，标记为不可用：%s", self.session_id, name)
+                # 旧布局（data/<name> 平铺）还能读，别把老会话的文件判成丢失
+                legacy = self.settings.data_dir / name
+                if legacy.is_file():
+                    host = legacy
+                else:
+                    logger.warning("会话 %s 的文件已不在 data/，标记为不可用：%s", self.session_id, name)
             self.uploads[name] = StagedFile(
                 host_path=host,
                 name=name,
@@ -158,7 +170,7 @@ class Session:
 
     def upload(self, source: Path) -> StagedFile:
         """落盘 → 校验 → 登记。容器缺席时不阻塞，等租到容器再统一重放。"""
-        staged = stage_file(source, self.settings.data_dir, self.settings.max_upload_mb)
+        staged = stage_file(source, data_root(self.settings, self.owner), self.settings.max_upload_mb)
         # 同名旧登记已失效时先摘掉：否则重传后会留下一个永远读不到的 chip
         base = safe_name(source.name)
         stale = self.uploads.get(base)

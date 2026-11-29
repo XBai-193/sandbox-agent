@@ -29,6 +29,10 @@ from pydantic import BaseModel, Field
 from ..config import Settings, load_settings
 from ..ingest import ALLOWED_SUFFIXES, UploadRejected, safe_name
 from ..logging_setup import setup_logging
+from ..paths import (
+    data_root,
+    legacy_flat_session_dirs,
+)
 from ..runner import execute_turn
 from ..sandbox.pool import LeasePool, WaitInfo
 from ..sandbox.runtime import artifact_kind
@@ -56,6 +60,7 @@ from .instances import (
 from .manager import SessionCapacityError, SessionManager, WebSession
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .metrics import render_prometheus
+from .migrate import migrate_flat_sessions
 
 logger = logging.getLogger(__name__)
 
@@ -279,12 +284,12 @@ def create_app(
         from ..trace import FanoutTracer, Tracer
         from .history.pg_trace import PgTracer
 
-        def tracer_factory(session_id: str) -> Any:
+        def tracer_factory(session_id: str, directory: Path) -> Any:
             pg_sink = PgTracer(backend.pool, session_id)
             if settings.trace_backend == "pg":
                 return pg_sink
             # 迁移期双写：两边条数对得上再切 pg（trace_backend 是唯一允许 both 的字段）
-            return FanoutTracer(Tracer(settings.workspace_dir / session_id / "trace.jsonl", session_id), pg_sink)
+            return FanoutTracer(Tracer(directory / "trace.jsonl", session_id), pg_sink)
 
     manager = SessionManager(
         settings,
@@ -529,10 +534,14 @@ def create_app(
             # 存储里没有就到此为止，不回删同名目录：PG 迁移期 workspace/ 里可能留着
             # 老会话目录，靠"猜一个 id 发 DELETE"就能删掉它们（与归属校验的 404 语义一致）
             raise HTTPException(404, "会话不存在")
-        directory = settings.workspace_dir / session_id
-        if directory.exists():
-            # 先 DB 后文件：文件删不掉只会留垃圾，反过来会留下指向不存在目录的会话行
-            shutil.rmtree(directory, ignore_errors=True)
+        # 会话目录可能在旧平铺位置，也可能在用户桶里；同名 id 只有一个真实目录，
+        # 两处都清掉，避免留下能"点开就 404"的空壳（ADR-032）
+        candidates = [settings.workspace_dir / session_id]
+        candidates += [entry / session_id for entry in settings.workspace_dir.iterdir() if entry.is_dir()]
+        for directory in candidates:
+            if directory.is_dir():
+                # 先 DB 后文件：文件删不掉只会留垃圾，反过来会留下指向不存在目录的会话行
+                shutil.rmtree(directory, ignore_errors=True)
         return {"ok": True, "files": [{"name": name, "sha256": digest} for name, digest in files]}
 
     @app.get("/api/sessions/{session_id}/transcript")
@@ -574,7 +583,10 @@ def create_app(
             raise HTTPException(400, f"不支持的文件类型 {suffix or '(无扩展名)'}")
 
         limit = settings.max_upload_mb * 1024 * 1024
-        temp_dir = Path(tempfile.mkdtemp(prefix="upload-", dir=settings.data_dir))
+        # 临时件进该用户的上传桶，避免不同用户在同名临时目录上互相看见（ADR-032）
+        bucket = data_root(settings, web_session.owner)
+        bucket.mkdir(parents=True, exist_ok=True)
+        temp_dir = Path(tempfile.mkdtemp(prefix="upload-", dir=bucket))
         target = temp_dir / name
         size = 0
         try:
@@ -870,11 +882,30 @@ def main() -> None:
     parser.add_argument(
         "--yes",
         action="store_true",
-        help="配合 --cleanup：真正删除；不带时只打印会删哪些（防误删别的实例）",
+        help="配合 --cleanup / --migrate-owners：真正执行；不带时只预演",
+    )
+    parser.add_argument(
+        "--migrate-owners",
+        action="store_true",
+        help="把旧平铺的 workspace/<sid> 会话目录搬进 workspace/<owner>/（默认预演，ADR-032）",
     )
     args = parser.parse_args()
 
     settings = Settings()
+
+    if args.migrate_owners:
+        report = migrate_flat_sessions(settings, dry_run=not args.yes)
+        print(report.summary())
+        for _key, source, target in report.moved:
+            print(
+                f"{'搬运' if args.yes else '可搬运'} {source.name} → "
+                f"{target.relative_to(settings.workspace_dir)}"
+            )
+        for _key, source, target in report.conflicts:
+            print(f"跳过 {source.name}：目标已存在 {target.relative_to(settings.workspace_dir)}")
+        if not args.yes and report.moved:
+            print("以上为预演；确认后加 --yes 真正搬运")
+        return
 
     if args.cleanup:
         report = cleanup_containers(settings, dry_run=not args.yes)
@@ -910,6 +941,13 @@ def main() -> None:
         settings.workspace_dir.resolve(),
         Path(args.log_file).resolve() if args.log_file else "仅控制台",
     )
+    legacy_sessions = legacy_flat_session_dirs(settings.workspace_dir)
+    if legacy_sessions:
+        logger.warning(
+            "有 %d 个会话目录仍在旧平铺布局（workspace/<sid>），多用户下目录名互可见；"
+            "运行 `sandbox-agent-web --migrate-owners` 预演并迁移（ADR-032）",
+            len(legacy_sessions),
+        )
 
     # 先建对账状态：main() 的启动对账与心跳线程都会往里记，/api/metrics 读它
     reconcile_state = ReconcileState()

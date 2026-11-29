@@ -120,9 +120,9 @@ def list_records(
     records: list[dict[str, Any]] = []
     if not workspace_dir.is_dir():
         return records
-    for directory in workspace_dir.iterdir():
-        if not is_session_dir(directory):
-            continue
+    from ..paths import iter_session_dirs  # 延迟导入：paths 只在函数内需要本模块的 is_session_dir
+
+    for directory in iter_session_dirs(workspace_dir):
         state = preview_state(directory)
         turns = int(state.get("turns") or 0)
         if turns <= 0:
