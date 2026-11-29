@@ -10,7 +10,7 @@
 | ---------------------------------- | ---------------------------------------------------------------- |
 | 上传并分析 Excel / CSV / JSON / Parquet | 宿主校验后拷入 `/sandbox/data`，容器内 pandas 读取                            |
 | 多轮追问、复用上轮变量                        | `InteractiveSandboxSession` 常驻 IPython 内核；会话向容器池租容器，租约内变量保留      |
-| 安全隔离                               | 断网、`cap_drop: ALL`、`no-new-privileges`、内存/PID 上限、容器内非 root 用户（uid 1000）、无宿主挂载 |
+| 安全隔离                               | 断网、`cap_drop: ALL`、`no-new-privileges`、内存/PID 上限、容器内非 root 用户（uid 1000）、根文件系统只读、无宿主挂载 |
 | 异常处理                               | 超时/容器失联/内核崩溃分别映射退出码，自动重建并**明确告知状态丢失**                            |
 | 结果回显                               | 结构化文本协议（状态/耗时/stdout/stderr/产物/下一步）                              |
 | 图表与导出                              | 写 `/sandbox/out`，执行后自动回传到 `workspace/<用户>/<会话>/artifacts/`     |
@@ -266,11 +266,19 @@ runtime_configs = {
     "ulimits": [fsize=256MB, nofile=1024],      # 单文件 / 打开文件数兜底
     "cap_drop": ["ALL"],                        # 丢弃 CHOWN/NET_RAW/SYS_ADMIN...
     "security_opt": ["no-new-privileges:true"],  # 阻断 setuid 提权
+    "read_only": True,                          # 根文件系统只读：可写处只剩下面的 tmpfs
     "tmpfs": {                                  # 磁盘配额：写超在容器内就是 ENOSPC
         "/tmp": "rw,nosuid,size=128m",
         "/sandbox/data": "rw,nosuid,nodev,mode=1777,size=512m",
         "/sandbox/work": "rw,nosuid,nodev,mode=1777,size=512m",
         "/sandbox/out": "rw,nosuid,nodev,mode=1777,size=256m",
+        # 只读根下，运行时要写的每个位置都得是 tmpfs（ADR-033）
+        "/sandbox/state": "rw,nosuid,nodev,mode=1777,size=128m",
+        "/sandbox/skills": "rw,nosuid,nodev,mode=1777,size=128m",
+        "/sandbox/.interactive": "rw,nosuid,nodev,mode=1777,size=128m",
+        "/sandbox/.cache": "rw,nosuid,nodev,mode=1777,size=128m",
+        "/sandbox/.sandbox-pip-cache": "rw,nosuid,nodev,mode=1777,size=32m",
+        "/home/sandbox": "rw,nosuid,nodev,mode=1777,size=128m",
     },
     "init": True,                               # tini 回收僵尸进程
     "labels": {"sandbox-agent": "runtime", "sandbox-agent.pool": "1"},
@@ -292,15 +300,21 @@ runtime_configs = {
 | `SANDBOX_AGENT_TMPFS_OUT_MB`  | 256 | `/sandbox/out` 容量                                     |
 | `SANDBOX_AGENT_FSIZE_LIMIT_MB` | 256 | 单文件大小上限（`ulimit fsize`），防一次 `df.to_csv` 写爆             |
 | `SANDBOX_AGENT_NOFILE_LIMIT`  | 1024 | 打开文件数上限（`ulimit nofile`）                              |
+| `SANDBOX_AGENT_TMPFS_AUX_MB`  | 128 | 辅助 tmpfs（state/skills/通道/缓存/home）的单挂载上限            |
+| `SANDBOX_AGENT_READ_ONLY_ROOTFS` | 1 | 根文件系统只读；调试可设 0 退回可写层（上传/回传不依赖它）             |
 
 **为什么 `/sandbox/{data,work,out}` 是 tmpfs（磁盘配额）**：容器可写层本身没有配额，  
 一段循环写 10GB 就能把宿主磁盘写满，而磁盘耗尽会波及同机所有租户。改成 tmpfs 后超限  
 直接变成容器内的 `ENOSPC`（个别超大单文件会先撞 `fsize`，报 `EFBIG`），模型能看懂并改写。  
 两个代价：① tmpfs 页计入 cgroup 内存，所以 `MEM_LIMIT` 默认抬到 3g，否则"能写多少文件"  
 和"能用多少内存"互相挤占；② 容器 restart 会清空 tmpfs——这与"每次租借都重置"的语义一致。  
-副作用是 Docker 归档 API（`put_archive`/`get_archive`）**只认可写层、看不见 tmpfs**：  
-上传文件与产物回传都要先落到 `/sandbox/state/.transfer` 再 `mv`/`cp` 进出，见 `runtime.py`  
-的 `_copy_to_runtime` / `_read_container_file`。
+文件进出容器不经过可写层：上传与产物回传都走 exec 流式（`sandbox/transfer.py`），  
+`docker cp` 那套归档 API 既看不见 tmpfs、在只读根下还会直接 400，已完全不参与（ADR-033）。
+
+**为什么根文件系统也设成只读**：一次性容器虽然随用随弃，但可写层是 ADR-014 记录的复用风险  
+源头；只读根把"能写哪里"收敛成一份 tmpfs 白名单，镜像本身也不可被容器内代码篡改。代价是  
+每次搬运多一次 `docker exec`（毫秒~百毫秒级）、单文件走内存——样例与产物常见在几 MB 级，  
+可接受；需要排查时可设 `SANDBOX_AGENT_READ_ONLY_ROOTFS=0` 退回可写层。
 
 ### 5.2.1 池配置
 
@@ -360,7 +374,7 @@ bash scripts/sandbox_shell.sh                                          # macOS /
 | 每次工具调用新建容器                                                               | 会话级容器 + 自动重建                       | 上游是单次计算，本项目是连续分析                   |
 | 异常只记宿主日志，返回 `sandbox error: environment unavailable`                     | 同样脱敏，但保留退出码与恢复提示                   | 用户需要知道"是超时还是容器挂了"                  |
 | 未预置镜像依赖                                                                  | 自建镜像 + 预创建 `.sandbox-venv`         | 断网环境下 `pip install ipython` 必然失败   |
-| `cap_drop: ALL` + `cap_add: DAC_OVERRIDE`                                | 相同                                 | 上游已验证的组合                           |
+| `cap_drop: ALL` + `cap_add: DAC_OVERRIDE`                                | 只留 `cap_drop: ALL`，不再补 DAC_OVERRIDE（ADR-027） | 上游硬编码 root 才需要补权；我们覆盖 `user` 后不需要 |
 
 ### 5.5 会话历史库：PostgreSQL（可选，ADR-023）
 

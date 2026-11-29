@@ -1339,3 +1339,85 @@ test_health_is_minimal`/`test_health_detail_reports_runtime`；`tests/test_serve
 - 既有接口用例同步：`test_server_api.py`（artifacts/缺失副本）、`test_server_auth.py`
   （owner 落盘位置）、`test_session_lazy.py`（恢复与重传）。
 - 全量：`-m "not pg"` 535 passed / 13 skipped；`-m sandbox` 15 passed / 2 skipped；ruff 全绿。
+
+---
+
+## ADR-033 read_only 根文件系统与 exec 流式传输：把"能写哪里"收敛成 tmpfs 白名单
+
+### 背景
+
+ADR-014 记录了"容器一次性"的结论，其中 read_only 之所以没落地，是因为 llm-sandbox 的
+文件搬运依赖 Docker 归档 API（`put_archive`/`get_archive`），而 `put_archive` 会向容器可写层
+写文件，容器 `read_only=True` 时直接 400。本轮（P2-1(b)）重新检查后确认两点：
+
+1. **归档 API 看不见 tmpfs**：ADR-028 之后 `/sandbox/{data,work,out}` 都是 tmpfs，此前靠
+   `/sandbox/state/.transfer` 中转目录绕开，但那只是"中转"，归档 API 仍在参与、仍需要可写层
+   （`/sandbox/state` 当时落在可写层）。
+2. **归档 API 在只读根下必失败**：一旦 `read_only=True`，`_upload_runner_script` 与内核命令
+   通道（`_write_remote_command`/`_read_remote_result`）全部走 `put_archive`/`get_archive`，
+   分别报 `400 ... "container rootfs is marked read-only"`。
+
+真容器 spike（`spike_readonly.py`）验证了替代方案可行：`exec_start(socket=True)` 打开 exec 的
+stdin 流、分块写 `cat > path` 可以 0.27s 写 5MB；`exec_start` 非 socket 模式直接返回 stdout
+字节（docker-py 已去掉 8 字节帧头），5MB 读回 sha256 一致。同时确认 /sandbox/data 等 tmpfs
+可写，而容器根层写入报 `Read-only file system`。
+
+### 决策
+
+1. `runtime_configs()` 增加 `"read_only": settings.read_only_rootfs`（默认 `True`），并删掉
+   ADR-014 里"不用 read_only"的旧注释；逃生开关允许调试时退回可写层。
+2. 所有运行时要写的位置都挂 tmpfs：原有 `/tmp`、`/sandbox/{data,work,out}` 之外，新增
+   `/sandbox/state`、`/sandbox/skills`、`/sandbox/.interactive`、`/sandbox/.cache`、
+   `/sandbox/.sandbox-pip-cache`（32m）、`/home/sandbox`，统一 `rw,nosuid,nodev,mode=1777`、
+   容量取 `SANDBOX_AGENT_TMPFS_AUX_MB`（默认 128m）。这样容器内"能写哪里"就是一份白名单。
+3. 新增 `src/sandbox_agent/sandbox/transfer.py`：文件进出容器不再用归档 API。
+   - `write_file(session, remote, source)`：`exec_create(["/bin/sh","-c", "mkdir -p <parent> && cat > <remote>"], stdin=True)`，
+     `exec_start(socket=True)` 拿到原始 socket，分块 `send`（NpipeSocket 的 `sendall` 只调一次
+     `WriteFile` 不保证写完，必须按返回值循环），finally `close()` 让容器侧 `cat` 收到 EOF，
+     再轮询 `exec_inspect` 的 `ExitCode`。
+   - `read_file(session, remote)`：`exec_create(["cat", remote])`，`exec_start` 直接返回 bytes，
+     `exec_inspect` 校验退出码。
+   - 远端路径统一按 POSIX 校验与拼接：`validate_remote_path` 用 `PurePosixPath` 拒绝 `..`，
+     `posixpath.dirname` 取父目录（`Path("/sandbox/data/x").parent` 在 Windows 上会变成
+     `\sandbox\data`，导致 `mkdir -p` 失败）。
+4. 内核命令通道覆写为 exec 流式：`CleanKernelSession._write_remote_command` 用
+   `json.dumps({"id","code"})` 走 `write_file`，`_read_remote_result` 走 `read_file` + `json.loads`；
+   `_ensure_runtime_dependencies` 覆写为只 `mkdir -p <commands> <results>`，跳过上游
+   `pip install ipython`（只读根下 pip cache 目录不可写；镜像已预装 ipython）。
+5. 非池路径的会话类统一为 `CleanKernelSession`（`_reset_on_open = False`）：上游
+   `InteractiveSandboxSession._upload_runner_script` 走归档 API，只读根下必失败。
+6. 产物落盘顺带改为原子写：`_read_container_file` 先写 `<name>.part` 再 `os.replace`，
+   半截文件不会出现在 artifacts 目录里。
+
+### 代价
+
+- 每次文件搬运多一次 `docker exec`（毫秒~百毫秒级）；单文件整体走内存（样例/产物常见
+  几 MB 级，可接受；`max_upload_mb` 仍是硬上限）。
+- 内核命令通道不再落可写层，事后无法从容器里翻出已执行的代码/结果文件；轨迹以宿主
+  `trace.jsonl` 为准。
+- 主容器与 exec 多一层 shell/`cat` 进程，`pids_limit` 需留出余量（默认 256 足够）。
+- 只读根 + tmpfs 白名单要求"镜像里任何运行时写路径"必须显式列出；新增写路径时要同时改
+  `_memory_tmpfs()`，否则模型会看到 `EROFS`。
+- Windows 上 `NpipeSocket.shutdown()` 等价于 close，不能半关闭；实现依赖"关闭连接=EOF"
+  的语义，若上游 docker-py 改行为需同步调整。
+
+### 否决
+
+- **继续可写层**：ADR-014 的复用泄漏风险与"容器内可篡改镜像"问题仍在，且归档 API 依赖
+  可写层这个耦合会一直存在。
+- **只对池容器 read_only、非池保持可写**：两套文件搬运路径、两套测试，复杂度翻倍。
+- **用 bind mount / volume 把宿主目录挂进容器**：违反 P2"不 bind mount 宿主目录"的规范；
+  且多租户下容易挂错目录。
+- **把代码/文件写进命令字符串**：大文件会撞 `ARG_MAX` 与 `exec` 长度限制，也更难脱敏。
+
+### 验证
+
+- `tests/test_pool_unit.py::test_runtime_configs_makes_rootfs_read_only`：`read_only is True`、
+  六个辅助 tmpfs 键存在且容量正确、`read_only_rootfs=False` 时可关闭。
+- `tests/test_pool_integration.py::test_read_only_rootfs_with_exec_transfer`：真实容器
+  `HostConfig["ReadonlyRootfs"] is True`；容器根写 `/opt` 报 `EROFS(30)`；`session.upload()`
+  落 `/sandbox/data` 后 pandas 可读；写 `/sandbox/out/summary.csv` 后产物回传到宿主。
+- `tests/test_runtime_lease.py`、`tests/test_runtime_skills.py`、`tests/fakes.py` 同步改为
+  `write_file`/`read_file` 语义；`test_upload_does_not_touch_host_permissions` 固化"不再 chmod
+  宿主文件"。
+- 全量：`-m "not pg"` 538 passed / 12 skipped；`-m sandbox` 16 passed / 2 skipped；ruff 全绿。

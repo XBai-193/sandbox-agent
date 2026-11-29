@@ -83,6 +83,8 @@ class FakeContainerSession:
         self.closed = False
         # 模拟 docker.errors.NotFound 等容器侧异常；设置后所有命令都抛
         self.error: Exception | None = None
+        # 容器内「文件内容」：read_file 从这里读，write_file 写到这里
+        self.contents: dict[str, bytes] = {}
 
     def execute_command(self, command: str) -> SimpleNamespace:
         self.commands.append(command)
@@ -91,25 +93,23 @@ class FakeContainerSession:
         if command.startswith("stat -c %s"):
             remote = command.split()[-1].strip("'\"")
             return SimpleNamespace(exit_code=0, stdout=str(self.sizes.get(remote, 0)), stderr="")
-        # 真实实现先把文件 put_archive 到 /sandbox/state/.transfer，再用 mv 搬进 tmpfs；
-        # 这里把 cop 记录的目的地改写成最终路径，测试继续按「文件最终落在哪」断言。
-        self._apply_move(command)
         return SimpleNamespace(exit_code=0, stdout="", stderr="")
 
-    def _apply_move(self, command: str) -> None:
-        if "mv -f " not in command:
-            return
-        tail = command.split("mv -f ", 1)[1]
-        parts = tail.split()
-        if len(parts) < 2:
-            return
-        source, dest = parts[0].strip("'\""), parts[1].strip("'\"")
-        for index, (host, remote) in enumerate(self.copied):
-            if remote == source:
-                self.copied[index] = (host, dest)
-                self.sizes[dest] = self.sizes.pop(source, 0)
-                break
+    def write_file(self, remote: str, source: object) -> None:
+        """模拟 exec 流式写入：记录落点，并把字节存进 contents。"""
+        if self.error is not None:
+            raise self.error
+        raw = source if isinstance(source, (bytes, bytearray)) else None
+        data = bytes(raw) if raw is not None else Path(str(source)).read_bytes()
+        self.copied.append((str(source) if raw is None else "<bytes>", remote))
+        self.sizes[remote] = len(data)
+        self.contents[remote] = data
 
+    def read_file(self, remote: str) -> bytes:
+        """模拟 exec 流式读取；未登记的路径按空文件处理。"""
+        if self.error is not None:
+            raise self.error
+        return self.contents.get(remote, b"")
 
     def copy_to_runtime(self, source: str, remote: str) -> None:
         self.copied.append((source, remote))

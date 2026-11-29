@@ -75,11 +75,20 @@ def _memory_tmpfs(settings: Settings) -> dict[str, str]:
     """
     data_mb = max(settings.tmpfs_data_mb, 2 * settings.max_upload_mb)
     flags = "rw,nosuid,nodev,mode=1777"
+    aux_mb = settings.tmpfs_aux_mb
     return {
         "/tmp": "rw,nosuid,size=128m",
         "/sandbox/data": f"{flags},size={data_mb}m",
         "/sandbox/work": f"{flags},size={settings.tmpfs_work_mb}m",
         "/sandbox/out": f"{flags},size={settings.tmpfs_out_mb}m",
+        # 根文件系统只读后（ADR-033），所有"运行时需要写"的位置都得是 tmpfs：
+        # 内核通道、状态、技能、matplotlib/pip 缓存、home，都是容器用户要写的。
+        "/sandbox/state": f"{flags},size={aux_mb}m",
+        "/sandbox/skills": f"{flags},size={aux_mb}m",
+        "/sandbox/.interactive": f"{flags},size={aux_mb}m",
+        "/sandbox/.cache": f"{flags},size={aux_mb}m",
+        "/sandbox/.sandbox-pip-cache": f"{flags},size=32m",
+        "/home/sandbox": f"{flags},size={aux_mb}m",
     }
 
 
@@ -111,6 +120,9 @@ def runtime_configs(
     关于资源：内存/PID 之外补齐 CPU、swap 与磁盘三维（ADR-028）。
     ``memswap_limit`` 与 ``mem_limit`` 同额，否则 OOM 会推迟到 swap 耗尽之后；
     ``/sandbox/{data,work,out}`` 用 tmpfs 限容，超限在容器内就是 ENOSPC。
+
+    关于可写性：根文件系统只读，可写处只有 tl;dr 的 tmpfs（业务目录 + 内核通道 +
+    缓存 + home）。文件进出容器因此改为 exec 流式传输，见 ADR-033。
     """
     labels = {"sandbox-agent": "runtime"}
     if pooled:
@@ -129,9 +141,9 @@ def runtime_configs(
         "ulimits": _ulimits(settings),
         "cap_drop": ["ALL"],
         "security_opt": ["no-new-privileges:true"],
-        # 注：不用 read_only=True——Docker 的 archive API 会拒绝向只读根写入，
-        # 而 llm-sandbox 用 put_archive 传文件（先写 /sandbox/state/.transfer 再搬进 tmpfs）。
-        # 租户隔离改由「每次租借重启容器 + 清目录 + venv 指纹校验」实现。
+        # 根文件系统只读：唯一可写处是上面列出的 tmpfs。文件进出容器走 exec 的
+        # stdin/stdout（ADR-033），不再依赖可写层或 Docker 归档 API。
+        "read_only": settings.read_only_rootfs,
         "tmpfs": _memory_tmpfs(settings),
         "init": True,
         "labels": labels,

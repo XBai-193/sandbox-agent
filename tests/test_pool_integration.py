@@ -89,7 +89,9 @@ def test_reused_container_starts_from_clean_kernel(
             "open('/sandbox/out/junk.txt', 'w').write('x')\n"
             "print('first done')"
         )
-        assert result.exit_code == 0, result.stderr
+        if result.exit_code:
+            echo = (result.stdout or "") + (result.stderr or "")
+            raise AssertionError(echo[-2000:])
         first_session.close()
 
         second = Session.create(pool_settings, pool=pool)
@@ -213,6 +215,70 @@ def test_container_has_cpu_swap_and_tmpfs_limits(
         assert 120 <= total_mb <= 128, f"/sandbox/work 容量异常：{total_mb}MB"
         assert "ERRNO 28" in probe.stdout, "写超 tmpfs 必须报 ENOSPC(28)"
         assert "WROTE" not in probe.stdout
+    finally:
+        session.close()
+        pool.close()
+
+
+def test_read_only_rootfs_with_exec_transfer(
+    settings: Settings, docker_ready: None, tmp_path: Path
+) -> None:
+    """只读根 + exec 流式传输的端到端验收（ADR-033）。
+
+    断言三件事：Docker 真的把根挂成只读（``HostConfig.ReadonlyRootfs``）、
+    写 tmpfs 正常而写根层报 EROFS、上传/执行/产物回传这条全链路不依赖可写层。
+    """
+    docker = pytest.importorskip("docker")
+    client = docker.from_env()
+    tuned = settings.model_copy(
+        update={
+            "pool_size": 1,
+            "pool_prewarm": 0,
+            "pool_acquire_timeout_s": 30,
+            "max_artifact_mb": 8,
+        }
+    )
+    pool = LeasePool(tuned)
+    pool.start()
+    session = Session.create(tuned, pool=pool)
+    try:
+        session.ensure_runtime()
+        container_id = session.runtime.stats["lease"]["container"]
+        host = client.containers.get(container_id).attrs["HostConfig"]
+        assert host["ReadonlyRootfs"] is True, "根文件系统必须是只读"
+
+        probe = session.runtime.execute(
+            "from pathlib import Path\n"
+            "Path('/sandbox/data/writable.txt').write_text('ok')\n"
+            "try:\n"
+            "    Path('/opt/should-fail.txt').write_text('x')\n"
+            "    print('ROOT-WRITABLE')\n"
+            "except OSError as exc:\n"
+            "    print('ROOT-ERRNO', exc.errno)\n"
+        )
+        assert probe.exit_code == 0, probe.stderr
+        assert "ROOT-ERRNO 30" in probe.stdout, f"写根层应报 EROFS(30)：{probe.stdout!r}"
+        assert "ROOT-WRITABLE" not in probe.stdout
+
+        # 上传 → 容器内读 → 写产物 → 回传宿主（全部走 exec，不碰可写层）
+        source = tmp_path / "orders.csv"
+        source.write_text("区域,销售额\n华东,300\n", encoding="utf-8")
+        staged_file = session.upload(source)
+        assert staged_file.available
+
+        result = session.runtime.execute(
+            "import pandas as pd\n"
+            f"df = pd.read_csv('/sandbox/data/{staged_file.name}')\n"
+            "df.to_csv('/sandbox/out/summary.csv', index=False)\n"
+            "print(int(df['销售额'].sum()))\n"
+        )
+        assert result.exit_code == 0, result.stderr
+        assert "300" in result.stdout
+        summary = next(item for item in result.artifacts if item.name == "summary.csv")
+        assert summary.size_bytes > 0
+        landed = session.directory / "artifacts" / "summary.csv"
+        assert landed.is_file(), f"产物没有落盘：{landed}"
+        assert "华东" in landed.read_text(encoding="utf-8")
     finally:
         session.close()
         pool.close()

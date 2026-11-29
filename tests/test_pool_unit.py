@@ -216,6 +216,34 @@ def test_runtime_configs_limits_cpu_swap_and_disk(settings: Settings) -> None:
     assert ulimits["nofile"]["Soft"] == settings.nofile_limit
 
 
+def test_runtime_configs_makes_rootfs_read_only(settings: Settings) -> None:
+    """根文件系统只读，可写处只剩 tmpfs（ADR-033）。
+
+    只读根是 P2-1 的验收点：文件进出容器已改走 exec 流式（``transfer.py``），
+    但还要保证内核通道、缓存、home 这些「运行时需要写」的位置都挂了 tmpfs，
+    否则容器起来后 write 全部失败。
+    """
+    cfg = runtime_configs(settings)
+    assert cfg["read_only"] is True
+
+    tmpfs = cfg["tmpfs"]
+    for key in (
+        "/sandbox/state",
+        "/sandbox/skills",
+        "/sandbox/.interactive",
+        "/sandbox/.cache",
+        "/sandbox/.sandbox-pip-cache",
+        "/home/sandbox",
+    ):
+        assert key in tmpfs, f"{key} 没有 tmpfs，只读根下会写失败"
+        assert "size=" in tmpfs[key]
+    assert f"size={settings.tmpfs_aux_mb}m" in tmpfs["/sandbox/state"]
+    assert "size=32m" in tmpfs["/sandbox/.sandbox-pip-cache"]
+
+    writable_off = settings.model_copy(update={"read_only_rootfs": False})
+    assert runtime_configs(writable_off)["read_only"] is False
+
+
 def test_runtime_configs_data_tmpfs_follows_upload_quota(settings: Settings) -> None:
     """``/sandbox/data`` 容量取 ``max(配置下限, 2×上传上限)``：上传配额放大后不能被磁盘卡住。"""
     tight = settings.model_copy(update={"max_upload_mb": 10, "tmpfs_data_mb": 512})

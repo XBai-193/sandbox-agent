@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import pytest
@@ -70,18 +69,18 @@ def test_attach_replays_registered_uploads(runtime: SandboxRuntime, opened: list
     assert runtime.stats["running"] is True
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows 的 chmod 只有只读位，测不了 0600→0644")
-def test_upload_relaxes_host_permissions_for_container_user(
+def test_upload_does_not_touch_host_permissions(
     runtime: SandboxRuntime, opened: list, tmp_path: Path
 ) -> None:
-    """容器内是 uid 1000：宿主侧 0600 的暂存文件传进去读不到，上传前统一放宽到 0644。"""
+    """文件走 exec 流式写入（ADR-033）：不再需要为容器里能读而放宽宿主权限。"""
     source, uploads = _upload_file(tmp_path)
     source.chmod(0o600)
+    before = source.stat().st_mode & 0o777
     runtime.bind_upload_source(uploads)
 
     runtime.ensure_attached()
 
-    assert source.stat().st_mode & 0o777 == 0o644
+    assert source.stat().st_mode & 0o777 == before, "上传不允许改宿主文件权限"
     assert opened[0].copied == [(str(source), "/sandbox/data/orders.csv")]
 
 

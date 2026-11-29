@@ -19,8 +19,8 @@
 from __future__ import annotations
 
 import ast
-import contextlib
 import logging
+import os
 import re
 import shlex
 import threading
@@ -39,9 +39,10 @@ from ..config import Settings
 from ..ingest import StagedFile
 from ..trace import TraceSink
 from .docker_env import ensure_docker_endpoint
-from .kernel import _EMIT_BOOTSTRAP, open_clean_session
+from .kernel import _EMIT_BOOTSTRAP, CleanKernelSession, open_clean_session
 from .policy import Finding, scan_code
 from .pool import Lease, LeasePool, LeaseTimeout, PoolUnavailable, runtime_configs
+from .transfer import TransferError
 
 logger = logging.getLogger(__name__)
 
@@ -50,10 +51,6 @@ WORK_DIR = "/sandbox/work"
 OUT_DIR = "/sandbox/out"
 # 技能脚本单独放一处：它不是用户数据，换租后要按宿主版本整棵覆盖回容器
 SKILLS_DIR = "/sandbox/skills"
-# 归档 API（put_archive/get_archive）只认容器的可写层，看不见 tmpfs 挂载点，
-# 所以和 /sandbox/{data,work,out} 这些 tmpfs 目录换文件时，先在这个层目录中转再搬。
-TRANSFER_DIR = "/sandbox/state/.transfer"
-
 # 退出码语义（与 shell 惯例对齐，便于模型理解）
 EXIT_OK = 0
 EXIT_TIMEOUT = 124
@@ -63,21 +60,6 @@ EXIT_BLOCKED = 126
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".svg"}
 
-
-def _relax_permissions(host_path: Path) -> None:
-    """把待上传文件放宽到 0644。
-
-    ``copy_to_runtime`` 走 ``put_archive``：tar 成员的权限位取自宿主文件，容器里的
-    属主却是 root。容器以非 root 账号运行时，宿主侧 0600（Linux 上 ``umask 077``、
-    ``NamedTemporaryFile`` 默认值）会表现为"文件在容器里但读不到"。这里统一补上读位；
-    只按位 OR，不覆盖已有权限（技能脚本若带可执行位也不会被抹掉）。
-    """
-    try:
-        mode = host_path.stat().st_mode & 0o777
-    except OSError:  # pragma: no cover - 权限位异常不该阻断上传
-        return
-    with contextlib.suppress(OSError):  # pragma: no cover - Windows 上只切只读位
-        host_path.chmod(mode | 0o444)
 
 # 容器侧 emit() 打印的登记行；宿主据此拿到"名字 → 值"的确定映射
 EMIT_PREFIX = "@@EMIT@@"
@@ -344,7 +326,10 @@ class SandboxRuntime:
             return
         ensure_docker_endpoint()
         started = time.perf_counter()
-        session = InteractiveSandboxSession(
+        # 用 CleanKernelSession 而不是上游类：上游的 `_upload_runner_script` 走
+        # put_archive，`read_only` 根文件系统下会因"没有可写层"直接 400
+        # （ADR-033）；本类的覆写版本走 exec，新容器不需要 reset。
+        session = CleanKernelSession(
             lang="python",
             image=self._settings.image,
             keep_template=True,  # 避免关闭会话时删除镜像、下次重新拉取
@@ -355,6 +340,7 @@ class SandboxRuntime:
             # 镜像已预装全部依赖，跳过语言环境的联网安装步骤
             skip_environment_setup=True,
         )
+        session._reset_on_open = False  # type: ignore[attr-defined] - 新容器没有上一租户状态
         try:
             session.open()
         except (SandboxError, DockerException) as exc:
@@ -371,7 +357,7 @@ class SandboxRuntime:
     def _ensure_dirs(self) -> None:
         assert self._session is not None
         self._session.execute_command(
-            f"mkdir -p {DATA_DIR} {WORK_DIR} {OUT_DIR} {SKILLS_DIR} {TRANSFER_DIR}"
+            f"mkdir -p {DATA_DIR} {WORK_DIR} {OUT_DIR} {SKILLS_DIR}"
         )
 
     def close(self) -> None:
@@ -444,7 +430,7 @@ class SandboxRuntime:
         try:
             self._copy_to_runtime(host_path, remote)
             stat = self._session.execute_command(f"stat -c %s {shlex.quote(remote)}")
-        except (SandboxError, DockerException) as exc:
+        except (SandboxError, DockerException, TransferError) as exc:
             raise SandboxUnavailable(f"上传失败：{exc}") from exc
 
         actual = int((stat.stdout or "0").strip() or 0)
@@ -456,53 +442,27 @@ class SandboxRuntime:
         return expected
 
     def _copy_to_runtime(self, host_path: Path, remote: str) -> None:
-        """统一入口：先把宿主任主权限放宽，再交给上游的 ``put_archive``。
+        """把宿主文件写进容器：走 exec 的 stdin，不依赖可写层。
 
-        容器内执行用户是 uid 1000，而 ``put_archive`` 落盘的属主是 root、权限位来自
-        tar 成员——不放宽的话，Linux 宿主上读不读得到取决于部署机的 umask。
-
-        另外 ``/sandbox/{data,work,out}`` 是 tmpfs：Docker 的 ``put_archive`` 写的是
-        容器可写层，写进这些路径会被挂载点盖住（``ls`` 看不到），所以先写层里的中转目录，
-        再由容器用户 ``mv`` 搬到目标位置。
+        早先的做法是 ``put_archive`` + 层内中转目录，有两个硬限制：归档 API 看不见 tmpfs
+        挂载点，且 ``read_only`` 根文件系统下没有可写层可中转。改成由容器用户执行
+        ``cat > 远程路径`` 后从 stdin 喂字节后，两个限制一起消失，落盘属主就是容器用户，
+        也不再需要 chmod 宿主文件（ADR-033）。
         """
         assert self._session is not None
-        _relax_permissions(host_path)
-        staged = f"{TRANSFER_DIR}/{Path(remote).name}"
-        self._session.execute_command(f"mkdir -p {shlex.quote(TRANSFER_DIR)}")
-        self._session.copy_to_runtime(str(host_path), staged)
-        self._move_container_file(staged, remote)
-
-    def _move_container_file(self, source: str, dest: str) -> None:
-        """容器内搬移文件（跨 tmpfs / 可写层都行），失败即视为沙箱不可用。"""
-        assert self._session is not None
-        parent = str(Path(dest).parent)
-        script = f"mkdir -p {shlex.quote(parent)} && mv -f {shlex.quote(source)} {shlex.quote(dest)}"
-        # llm-sandbox 的 execute_command 不做 shell 解析，复合命令要自己交给 sh。
-        result = self._session.execute_command(f"/bin/sh -c {shlex.quote(script)}")
-        if result.exit_code != 0:
-            detail = (result.stderr or result.stdout or "").strip()[:200]
-            raise SandboxUnavailable(f"容器内搬移文件失败：{detail}")
+        self._session.write_file(remote, host_path)
 
     def _read_container_file(self, remote: str, local: Path) -> None:
-        """把容器里的文件拉回宿主，绕开「归档 API 看不见 tmpfs」的限制。
+        """把容器里的文件读回宿主：走 exec 的 stdout，不依赖可写层。
 
-        先 ``cp`` 到可写层里的中转目录（原文件留在原处，供同一会话后续步骤继续读），
-        再用 ``copy_from_runtime`` 拉回；单个产物最大 ``max_artifact_mb``，中转开销可忽略。
+        读到的字节先写同名 ``.part`` 再 ``os.replace`` 原子替换，避免半截文件被并发读到
+        （产物推送与列表可能同时发生）。``read_only`` 根文件系统下同样可用（ADR-033）。
         """
         assert self._session is not None
-        staged = f"{TRANSFER_DIR}/artifact.tmp"
-        script = (
-            f"mkdir -p {shlex.quote(TRANSFER_DIR)} && cp -f {shlex.quote(remote)} {shlex.quote(staged)}"
-        )
-        # llm-sandbox 的 execute_command 不做 shell 解析，复合命令要自己交给 sh。
-        result = self._session.execute_command(f"/bin/sh -c {shlex.quote(script)}")
-        if result.exit_code != 0:
-            detail = (result.stderr or result.stdout or "").strip()[:200]
-            raise SandboxUnavailable(f"暂存产物失败：{detail}")
-        try:
-            self._session.copy_from_runtime(staged, str(local))
-        finally:
-            self._session.execute_command(f"rm -f {shlex.quote(staged)}")
+        data = self._session.read_file(remote)
+        part = local.with_name(local.name + ".part")
+        part.write_bytes(data)
+        os.replace(part, local)
 
     def sync_uploads(self, uploads: dict[str, StagedFile] | None = None) -> list[str]:
         """把会话登记过、但还没进容器的文件补齐（幂等）。

@@ -12,7 +12,7 @@
 
 ## 1. 结论摘要
 
-**一句话**：P0 与 P1 的六批改造（非 root、资源五维、配额/health/cleanup、指标、超时收割、对账审计）与 P1-4 宿主目录分桶都已落地并验收（ADR-027～ADR-032）；剩余缺口集中在 **P2：`read_only` 根文件系统解阻、执行结果结构/审计事件体系、多进程容量与宿主目录迁移的收尾**。
+**一句话**：P0、P1 与 P2-1(b) 的改造（非 root、资源五维、配额/health/cleanup、指标、超时收割、对账审计、宿主目录分桶、只读根 + exec 流式传输）都已落地并验收（ADR-027～ADR-033）；剩余缺口集中在 **P2-2 seccomp/AppArmor、P2-3 执行结果结构/审计事件体系、P2-4 多进程容量**。
 
 ### 1.1 五条 P0
 
@@ -45,7 +45,7 @@
 
 ## 2. 对照表
 
-> 60 条逐项判定：**达标 35 / 部分达标 18 / 缺失 4 / 不适用 3**（2026-11-29 随 M1–M6 落地更新）。详述见 §3，达标明细见 §5。
+> 60 条逐项判定：**达标 36 / 部分达标 17 / 缺失 4 / 不适用 3**（2026-11-29 随 M1–M6 落地更新）。详述见 §3，达标明细见 §5。
 
 ### A. 架构原则（规范 §3）
 
@@ -73,7 +73,7 @@
 | 15 | 磁盘配额 | MUST | 三个 `/sandbox/*` tmpfs + `fsize` ulimit（§3.2 已修，ADR-028） | 达标 |
 | 16 | `memswap_limit==mem_limit` | MUST | `memswap_limit = mem_limit`（§3.2 已修，ADR-028） | 达标 |
 | 17 | 网络默认禁 | MUST | `network_mode="none"` 默认（`config.py:115`） | 达标 |
-| 18 | read_only rootfs | SHOULD | rootfs 仍非只读；可写路径已全部 tmpfs 化（ADR-028，见 §3.12） | 部分达标（见 §3.12） |
+| 18 | read_only rootfs | SHOULD | `read_only: True`；运行时要写的路径（含 state/skills/通道/缓存/home）全部 tmpfs 白名单，文件进出走 exec 流式（§3.12 已修，ADR-033） | 达标 |
 | 19 | drop ALL caps + no-new-privileges | SHOULD | `cap_drop: ALL` + `no-new-privileges`，`DAC_OVERRIDE` 已随 ADR-027 移除 | 达标 |
 | 20 | seccomp/AppArmor | SHOULD | 依赖 Docker 默认 profile，未显式收紧（§3.13） | **缺失** |
 | 21 | 黑名单不当边界 | MUST NOT | `sandbox/policy.py` 明确定位为 advisory AST，ADR-004 声明"不是安全边界" | 达标 |
@@ -184,7 +184,8 @@
 > OOM 隔离生效（512m 容器里分配 1GB → 本轮 124 超时且另一会话不受影响）。
 > **实现约束（新发现）**：Docker 归档 API（`put_archive`/`get_archive`）只作用于可写层、**看不见 tmpfs
 > 挂载点**，所以文件搬运走 `/sandbox/state/.transfer` 中转（`runtime._copy_to_runtime()` /
-> `_read_container_file()`）；这同时让（b）先 tmpfs 化路线与 read_only 的 exec-stdin 路线解耦。
+> `_read_container_file()`）。该中转方案已随后续 ADR-033 整体废弃：文件进出改走 exec 流式
+> （`sandbox/transfer.py`），归档 API 不再参与，容器根可直接只读。
 
 - **现象**：能限制内存（2g）和 PID（256），没有 CPU 上限、没有 swap 上限、`/sandbox` 没有容量上限。规范 §10 的验收项里"写 10GB 文件"目前会真的把宿主磁盘写满。
 - **证据**：`sandbox/pool.py:75-85` 只有 `network_mode/mem_limit/pids_limit/cap_drop/cap_add/security_opt/tmpfs/init/labels`；`config.py:115-120` 只有 `network_mode/mem_limit/pids_limit`；`/tmp` 是 128m tmpfs，但 `/sandbox/{data,work,out}` 落在容器可写层。规范 §2.2 的五维 SessionConfig、§5.4 的"磁盘配额 MUST"与"`memswap_limit==mem_limit` MUST"。
@@ -322,12 +323,25 @@
 - **改法**：① `Content-Length` 预检中间件（超 `max_upload_mb + 1MB` 直接 413，不读满 50MB）；② 每用户同时上传数上限（与 P0-3 的配额一起）；③ 临时目录加 owner 子目录（与 P1-4 板块一致）。
 - **验证**：伪造大 `Content-Length` 请求应 413 且不落盘。
 
-### 3.12 P2-1 `read_only` rootfs（被 archive API 卡住）
+### 3.12 P2-1 `read_only` rootfs（已实施：ADR-033）
 
-- **证据**：`pool.py:81-83` 注释；`docs/adr.md:315-318`（ADR-014 记录 `400 container rootfs is marked read-only`；结论"除非重写 `copy_to_runtime` 走 exec stdin，否则不能用"）。
+> **状态（2026-11-29 已实施并验收）**：`runtime_configs()` 增加 `"read_only": settings.read_only_rootfs`
+> （默认 True，`SANDBOX_AGENT_READ_ONLY_ROOTFS=0` 可退回可写层）；运行时要写的位置全部挂 tmpfs
+> （`/sandbox/{data,work,out,state,skills,.interactive,.cache,.sandbox-pip-cache}`、`/home/sandbox`、
+> `/tmp`）；文件进出容器改走 exec 流式（新 `sandbox/transfer.py`：`exec_start(socket=True)` 写 stdin、
+> `exec_start` 读 stdout），内核命令通道也覆写为 json + `write_file`/`read_file`，并覆写
+> `_ensure_runtime_dependencies` 跳过 pip；非池路径统一用 `CleanKernelSession`；产物落盘改为
+> `.part` + `os.replace` 原子写。验证：`-m "not pg"` 538 passed / 12 skipped、`-m sandbox` 16 passed /
+> 2 skipped；`test_read_only_rootfs_with_exec_transfer` 在真实容器断言 `ReadonlyRootfs=True`、
+> 根层写入报 `EROFS(30)`、上传→pandas→产物回传全链路通过。
+
+- **证据（修复前）**：`pool.py:81-83` 注释；`docs/adr.md:315-318`（ADR-014 记录 `400 container rootfs is marked read-only`）。
 - **条款**：§5.4 read_only SHOULD。
-- **改法**：两条路线——(a) 覆写 `copy_to_runtime` 走 `exec_run` + stdin（可同时解决 3.1 的属主问题，但代码进入通道、大文件性能、错误处理都要重做）；(b) **先做 P0-2 的 tmpfs 化**：把所有可写路径（`/tmp`、`/sandbox/{data,work,out}`）都放到 tmpfs 上，可写层只剩镜像本身 + 一次性容器，收益接近 read_only 而成本低得多。建议先 (b)，(a) 作为后续独立改造。
-- **风险**：(a) 会与上游 `copy_to_runtime` 的语义分叉（`_ensure_directory_exists`/`_validate_container_path` 都要自己实现），升级易坏。
+- **关键发现**：归档 API（`put_archive`/`get_archive`）只作用于可写层，既看不见 tmpfs，在
+  read_only 下还会直接 400；`interactive.py` 的 `_upload_runner_script`、`_write_remote_command`、
+  `_read_remote_result` 都依赖它，所以"只读根"与"归档 API 搬运"互斥。
+- **代价**：每次搬运多一次 `docker exec`（毫秒~百毫秒级）、单文件走内存；内核命令通道不再落
+  可写层（轨迹以宿主 `trace.jsonl` 为准）；新增写路径时必须同步加 tmpfs，否则模型会看到 `EROFS`。
 
 ### 3.13 P2-2 seccomp / AppArmor
 
@@ -363,7 +377,7 @@
 | M3 | P0-4 / P0-3 / P0-5（**已实施并验收**） | 无（互不依赖，可并行） | `app.py`、`auth.py`、`manager.py`、`config.py`、新增 `server/instances.py` | ✅ 单测 `test_instances.py`/`test_sessions_quota.py` + health/detail 与登录退避用例；A/B 实例手工验证见 §7 #8（2026-11-29） |
 | M4 | P1-1 / P1-5（**已实施**） | M3 的配额字段 | `pool.py`、`app.py`、`manager.py`、新增 `server/metrics.py` | ✅ 格式/指标/计数单测（`test_server_metrics.py`、`test_pool_unit.py`）+ `/api/metrics` 鉴权用例（2026-11-29） |
 | M5 | P1-2 / P1-3（**已实施并验收**） | M3 的实例登记 | `kernel.py`、`runtime.py`、`server/instances.py`、`server/metrics.py`、`server/app.py` | ✅ `-m sandbox` 15 passed / 2 skipped + 真机：对账回收死实例容器并记累计计数、超时后进程树无残留且变量保留、卡死内核硬复位后可用（2026-11-29） |
-| M6 | P1-4 宿主目录分桶（**已实施并验收**）/ P2-1(b) / P2-3 | M3 | `paths.py`、`session.py`、`server/{store,app,file_store,migrate}.py`、`scripts/gc_data.py` | ✅ `test_owner_paths.py`（桶隔离/旧平铺兼容/迁移幂等）+ 535 passed / 15 sandbox（2026-11-29）；P2-1(a) 单独立项 |
+| M6 | P1-4 宿主目录分桶（**已实施并验收**）/ P2-1(b) 只读根 + exec 流式（**已实施并验收**）/ P2-3 | M3 | `paths.py`、`session.py`、`server/{store,app,file_store,migrate}.py`、`scripts/gc_data.py`；`sandbox/{transfer,kernel,runtime,pool}.py`、`config.py` | ✅ `test_owner_paths.py` + 535 passed / 15 sandbox；✅ `test_read_only_rootfs_with_exec_transfer` + 538 passed / 16 sandbox（2026-11-29，ADR-033） |
 
 - **M1 必须单独一个 PR**：切用户会同时改动上传、技能同步、内核启动三条链路，混在别的改造里出问题无法二分。
 - 每个 PR 都按 `AGENTS.md` 的验证清单跑：`ruff check .`、默认 474 个用例、涉及沙箱层补 `-m sandbox`、涉及技能 `tests/test_skills.py`。
@@ -372,7 +386,7 @@
 
 ---
 
-## 5. 已达标项（35 条，即 §2 中判为"达标"的行）
+## 5. 已达标项（36 条，即 §2 中判为"达标"的行）
 
 - **隔离骨架**：`network_mode=none`（`config.py:115`、`pool.py:75`）、`cap_drop: ALL`（`pool.py:78`）、`no-new-privileges`（`pool.py:80`）、`init=True`（`pool.py:85`）、无宿主挂载、`pids_limit=256`（`pool.py:77`）。
 - **执行身份与资源五维**：容器内 `user: sandbox`（uid 1000，ADR-027）、`nano_cpus`/`memswap_limit`/`pids_limit`、`/sandbox/{data,work,out}` 三个 tmpfs（含 `mode=1777`）与 `ulimits` fsize/nofile（ADR-028）。
@@ -385,6 +399,7 @@
 - **运维边界（ADR-029）**：`/api/health` 只回存活状态、细节进需登录的 `/api/health/detail`；`--cleanup` 默认 dry-run 且按实例心跳过滤（`server/instances.py`）；每账号会话/轮次配额（`manager.py` `try_begin_turn`/`end_turn`）；登录失败按 用户名+IP 退避，429 + `Retry-After`（`auth.LoginThrottle`）。
 - **可观测性（ADR-030）**：`/api/metrics` 输出 Prometheus 文本（手写、无依赖），覆盖会话/池/排队/取用/回收/销毁失败与「最近一次销毁错误」；销毁失败进重试队列而非静默丢弃；`/api/health/detail` 带 `pool_counters`。
 - **超时三段式与对账审计（ADR-031）**：超时先发 dash 兼容的 `kill -INT`（上游 `-SIGINT` 在 dash 下静默失败，且我们给 runner 正文加了恢复 SIGINT 默认处理的前导），再用 `/proc` 扫 runner 后代 TERM→KILL；中断后探活 3s 仍无响应才 `reset_kernel()` 硬复位内核（不 restart 容器，变量仅在硬复位这一极端场景丢失）。对账结果累加为 `/api/metrics` 的 `sandbox_reconcile_rounds_total`、`sandbox_ghosts_reclaimed_total{kind="dead_instance"|"unlabeled"}`、`sandbox_reconcile_failed_total`，并写「启动/周期对账审计」日志。
+- **只读根与 exec 流式传输（ADR-033）**：容器根 `read_only: True`，可写处收敛为 tmpfs 白名单（含 `state/skills/.interactive/.cache/.sandbox-pip-cache/home`）；上传/产物/内核命令通道全部走 `sandbox/transfer.py` 的 exec stdin/stdout，归档 API 不再参与；产物 `.part` + `os.replace` 原子落盘。
 - **宿主目录按用户分桶（ADR-032）**：`paths.py` 统一算桶，`workspace/<owner_key>/<sid>/` 与 `data/<owner_key>/<file>` 隔离多用户；旧平铺可读、`--migrate-owners` 幂等迁移；上传临时目录也进桶；`gc_data.py` 双布局遍历。
 - **静态审查定位正确**：`policy.py` 明确 advisory、语法错误放行、ADR-004 声明"不是安全边界"，与规范 §5.5 一致。
 - **日志**：服务进程日志统一走 `logger`（`--log-file`/`--log-level`）；`print` 只出现在两处非请求路径的 CLI/注入代码——`--cleanup` 的终端输出（`app.py:795-798`）、emit bootstrap 的容器内代码（`kernel.py:39`），另有 `server/history/backfill.py` 的迁移脚本输出。
@@ -398,7 +413,7 @@
 | `README.md:13` | 安全隔离行写"…**非 root 镜像**…" | 镜像确实是 `USER sandbox`（`Dockerfile:53`），但容器实际以 uid 0 运行 | 已落地（ADR-027）：README 改为"容器内非 root 用户（uid 1000）" |
 | `README.md:399` | 残余风险表："生产可换 rootless Podman 或 k8s + `runAsNonRoot`，并给 llm-sandbox 提 issue" | 过度悲观：上游 `container_config.update(runtime_configs)`（`docker.py:383-384`）允许覆盖 `user`，不需要换运行时 | 改写为"可在 `runtime_configs` 中覆盖 `user`，见 docs/sandbox-gap-analysis.md §3.1" |
 | `docs/adr.md:73-85`（ADR-005） | 保留 `DAC_OVERRIDE`；否决"改 llm-sandbox 源码/子类覆盖 user" | 否决的只是"改源码/子类"两条路，"传配置覆盖 user"没被讨论，且成本一行 | 实施 P0-1 时新增 ADR 记录：移除 DAC_OVERRIDE、权限位依赖、回滚方式；并更新 ADR-005 的"否决"清单 |
-| `docs/adr.md:315-318`（ADR-014） | "除非重写 `copy_to_runtime` 走 exec stdin，否则不能用 read_only" | 结论今天仍成立，但可先做 tmpfs 化（P0-2）拿到近似收益 | 做 P2-1 时更新该 ADR，写清"tmpfs 化 ≠ read_only"的剩余风险 |
+| `docs/adr.md:315-318`（ADR-014） | "除非重写 `copy_to_runtime` 走 exec stdin，否则不能用 read_only" | 前提已被 ADR-033 改写：`copy_to_runtime` 不再使用，文件进出走 `transfer.py` | 已落地（ADR-033），ADR-014 的结论在实现层面被取代 |
 | `README.md:653-663` | 已知限制："单进程池""登录开启后无登录限速/吊销""宿主 `data/` 不按租户隔离" | 与本文 P0-3/P1-4/P2-4 一致，不冲突 | 已落地（ADR-029）：退避与每用户配额已加，README 同步为"进程内计数，多副本仍需网关限速" |
 
 ---
@@ -427,4 +442,4 @@
 - **版本固定**：判定基于 `llm-sandbox==0.3.46`（`pyproject.toml` 已锁）。升级上游时，`docker.py:383-384` 的 `user` 覆盖行为、`interactive.py:308-317` 的 runner 写入方式、`core/mixins.py:210-265` 的 tar 过滤都可能变——**升级必须重跑 §7 第 1、2、7 项**。
 - **行号会漂移**：证据以"文件 + 函数名/常量名"为准，行号是本次快照；用 `rg 'def runtime_configs' src/` 之类定位后再读。
 - **复跑**：`uv run ruff check .` → `uv run pytest -q -m "not sandbox and not pg"` → `uv run pytest -q -m sandbox`（需镜像 `sandbox-agent-runtime:py313`）。
-- **计数口径**：§2 的 60 条判定（2026-11-29 随 M1–M6 更新 = 达标 35 / 部分达标 18 / 缺失 4 / 不适用 3；"待实测"不是现状判定，只在 §7 列。
+- **计数口径**：§2 的 60 条判定（2026-11-29 随 M1–M6 更新 = 达标 36 / 部分达标 17 / 缺失 4 / 不适用 3；"待实测"不是现状判定，只在 §7 列。

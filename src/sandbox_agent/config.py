@@ -126,6 +126,16 @@ class Settings(BaseSettings):
         default=256, ge=1, description="单文件大小上限（ulimit fsize，MB）：防一次 df.to_csv 写爆配额"
     )
     nofile_limit: int = Field(default=1024, ge=64, description="每进程打开文件数上限（ulimit nofile）")
+    tmpfs_aux_mb: int = Field(
+        default=128,
+        ge=32,
+        le=1024,
+        description="辅助目录 tmpfs 容量（MB）：state/skills/内核通道/缓存/home 各自独立挂载的上限",
+    )
+    read_only_rootfs: bool = Field(
+        default=True,
+        description="容器根文件系统只读；调试时可关掉退回可写层（上传/回传不依赖它，见 ADR-033）",
+    )
     cell_timeout_s: int = Field(default=90, ge=5, le=600, description="单次代码执行超时（秒）")
     session_ttl_s: int = Field(
         default=3600,

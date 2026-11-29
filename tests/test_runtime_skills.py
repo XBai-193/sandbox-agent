@@ -110,14 +110,14 @@ def test_skill_copy_failure_is_not_fatal(
     settings: Settings, runtime: SandboxRuntime, opened: list, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _make_skill(settings)
-    original = FakeContainerSession.copy_to_runtime
+    original = FakeContainerSession.write_file
 
-    def flaky(self: FakeContainerSession, source: str, remote: str) -> None:
-        if remote.startswith("/sandbox/state/.transfer/"):
+    def flaky(self: FakeContainerSession, remote: str, source: object) -> None:
+        if remote.startswith("/sandbox/skills/"):
             raise OSError("disk full")
-        original(self, source, remote)
+        original(self, remote, source)
 
-    monkeypatch.setattr(FakeContainerSession, "copy_to_runtime", flaky)
+    monkeypatch.setattr(FakeContainerSession, "write_file", flaky)
     runtime.ensure_attached()  # 不该抛
     assert runtime.stats["running"] is True
     assert runtime.stats["skills"] == 0

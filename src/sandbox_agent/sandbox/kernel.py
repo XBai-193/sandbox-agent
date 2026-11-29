@@ -14,15 +14,20 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import json
 import logging
 import shlex
 import time
+from pathlib import Path
+from typing import Any
 
 from llm_sandbox import InteractiveSandboxSession
 from llm_sandbox.exceptions import ContainerError
 from llm_sandbox.interactive import _INTERACTIVE_RUNNER_SCRIPT
 
 from ..config import Settings
+from .transfer import read_file as _read_file
+from .transfer import write_file as _write_file
 
 logger = logging.getLogger(__name__)
 
@@ -221,6 +226,47 @@ class CleanKernelSession(InteractiveSandboxSession):
         self._kernel_hard_resets += 1
         logger.info("内核超时卡死，已强制重启（第 %d 次）", self._kernel_hard_resets)
         return True
+
+    # ------------------------------------------------------------------ 文件
+    def write_file(self, remote: str, source: Path | bytes) -> None:
+        """通过 exec 的 stdin 把字节写进容器。
+
+        不依赖容器可写层，``read_only`` 根文件系统下同样可用；容器侧由容器用户
+        ``cat >`` 落盘，属主权限天然一致（ADR-033）。
+        """
+        _write_file(self, remote, source)
+
+    def read_file(self, remote: str) -> bytes:
+        """通过 exec 的 stdout 读容器文件字节（不依赖可写层，ADR-033）。"""
+        return _read_file(self, remote)
+
+    def _write_remote_command(self, remote_path: str, request_id: str, code: str) -> None:
+        """把一格的代码写进命令目录。
+
+        上游用 ``NamedTemporaryFile`` + ``copy_to_runtime``（归档 API）：``read_only``
+        根文件系统下既没有可写层、``/sandbox/.interactive`` 又是 tmpfs，两头都过不去。
+        改走 exec 的 stdin（ADR-033）。
+        """
+        payload = json.dumps({"id": request_id, "code": code}, ensure_ascii=False)
+        self.write_file(remote_path, payload.encode("utf-8"))
+
+    def _read_remote_result(self, remote_path: str) -> dict[str, Any]:
+        """读回一格的执行结果 JSON（走 exec 的 stdout，不依赖可写层，ADR-033）。"""
+        payload: dict[str, Any] = json.loads(self.read_file(remote_path).decode("utf-8"))
+        return payload
+
+    def _ensure_runtime_dependencies(self) -> None:
+        """跳过上游的 ``pip install``，只建通道目录。
+
+        上游 ``interactive.py::_ensure_runtime_dependencies`` 每次开内核都跑一次
+        ``pip install --cache-dir ... ipython``：镜像里 ipython 已预装，这条命令在
+        可写层时代只是空转，但 ``read_only`` 根文件系统下会因 pip cache 目录只读而
+        失败（``PIP_NO_INDEX=1`` 也装不了任何东西）。这里只保留建目录这一步。
+        """
+        result = self.execute_command(f"mkdir -p {self._commands_dir} {self._results_dir}")
+        if result.exit_code:
+            detail = (result.stderr or result.stdout or "").strip()[:300]
+            raise ContainerError(f"创建交互内核通道目录失败：{detail}")
 
     def _upload_runner_script(self) -> None:
         """以**容器用户**的身份写 runner 脚本，而不是走 ``put_archive``。
