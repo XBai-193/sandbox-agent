@@ -44,6 +44,8 @@ _POLL_INTERVAL_S = 0.2
 _NOTICE_INTERVAL_S = 2.0
 _PRESSURE_INTERVAL_S = 1.0
 _WATCHDOG_INTERVAL_S = 15.0
+# 每轮重试销毁多少容器：失败时容器仍在宿主上，一次全试会拖慢看门狗
+_DESTROY_RETRY_BATCH = 8
 
 
 class PoolUnavailable(RuntimeError):
@@ -196,6 +198,18 @@ class LeasePool:
         self._pressure: Callable[[], bool] | None = None
         self._watchdog: threading.Thread | None = None
         self._shutdown = threading.Event()
+        # 累计计数器（ADR-030）：进程内、只增不减，重启清零；出口是 /api/metrics。
+        # 销毁失败会同时进 _destroy_retry，由看门狗/对账周期重试，而不是只 force 一次。
+        self._metrics_lock = threading.Lock()
+        self._counters: dict[str, int] = {
+            "acquire_total": 0,
+            "acquire_timeout_total": 0,
+            "release_total": 0,
+            "reaped_total": 0,
+            "destroy_failed_total": 0,
+        }
+        self._destroy_retry: dict[str, Lease] = {}
+        self._last_destroy_error: str | None = None
 
     # ------------------------------------------------------------------ 生命周期
     def start(self) -> None:
@@ -233,6 +247,7 @@ class LeasePool:
             except Exception:  # noqa: BLE001
                 logger.warning("关闭容器池时出错", exc_info=True)
         # 兜底：上游在并发边界上偶尔会丢引用，按实例标签再扫一遍，确保不留容器
+        self.retry_destroy_pending()
         self._sweep_orphans()
 
     def _sweep_orphans(self) -> None:
@@ -251,7 +266,12 @@ class LeasePool:
             try:
                 container.remove(force=True)
             except Exception:  # noqa: BLE001
-                logger.debug("删除遗留容器失败 %s", getattr(container, "id", "?"), exc_info=True)
+                self._bump("destroy_failed_total")
+                logger.warning(
+                    "删除遗留容器失败 %s（已计入 destroy_failed_total）",
+                    getattr(container, "id", "?"),
+                    exc_info=True,
+                )
         if leftovers:
             logger.info("退出清扫：删除本进程遗留容器 %d 个", len(leftovers))
 
@@ -338,6 +358,7 @@ class LeasePool:
                             logger.warning("池压力回收失败", exc_info=True)
                     if waited >= timeout:
                         info = self.wait_info(waited, timeout)
+                        self._bump("acquire_timeout_total")
                         raise LeaseTimeout(
                             f"沙箱池已满（{info.in_use}/{info.max_size} 在占用），"
                             f"排队 {timeout:.0f}s 仍未获得容器，请稍后重试"
@@ -362,6 +383,7 @@ class LeasePool:
                 )
                 with self._lock:
                     self._live[lease.token] = lease
+                self._bump("acquire_total")
                 snapshot = self.stats()
                 logger.info(
                     "会话 %s 租到容器 %s（占用 %d/%d）",
@@ -381,6 +403,7 @@ class LeasePool:
             known = self._live.pop(lease.token, None)
         if known is None:  # 幂等：重复归还直接忽略
             return
+        self._bump("release_total")
         lease.touch()
         # 默认一次性使用：可写层里可能有任何东西（venv、site-packages、/etc…），
         # 逐个清理永远清不干净，只有销毁才能保证下一个会话拿到"从镜像长出来"的容器。
@@ -416,35 +439,83 @@ class LeasePool:
         with self._lock:
             return not lease.dead and self._live.get(lease.token) is lease
 
-    def _destroy(self, lease: Lease, *, dirty: bool = False) -> None:
-        """销毁容器；``dirty=True`` 才是"脏租约"（执行中断/容器不可信）。"""
+    def _destroy(self, lease: Lease, *, dirty: bool = False) -> bool:
+        """销毁容器并返回是否成功；失败进重试队列（ADR-030）。
+
+        销毁是"尽力而为"的：它发生在归还路径上，抛异常会把一次正常的轮次结束
+        变成 500。所以失败不抛，而是计入 ``destroy_failed_total``、写一条 error
+        日志、把容器放进 ``_destroy_retry``，等看门狗/对账下一轮再试——静默吞掉
+        才是真问题（幽灵容器的来源）。
+        """
+        return self._try_destroy(lease, dirty=dirty)
+
+    def _try_destroy(self, lease: Lease, *, dirty: bool = False) -> bool:
         pool = self._pool
         if pool is None:
-            return
+            return True
         try:
             with pool._lock:
                 pool._destroy_container(lease.pooled)
-            if dirty:
-                logger.warning("容器 %s 已销毁（脏租约）", lease.short_id)
-            else:
-                logger.debug("容器 %s 已销毁（一次性租约）", lease.short_id)
         except NotFound:
             # 容器已被 watchdog / 外部 docker rm 删掉：这不是错误，别再打整段 traceback
             logger.info("容器 %s 已不存在，无需销毁", lease.short_id)
+            return True
         except Exception:  # noqa: BLE001
             logger.warning("销毁容器 %s 失败，尝试强制删除", lease.short_id, exc_info=True)
             try:
                 lease.pooled.container.remove(force=True)
             except NotFound:
                 logger.info("容器 %s 已不存在，无需强制删除", lease.short_id)
-            except Exception:  # noqa: BLE001
-                logger.warning("强制删除容器 %s 也失败", lease.short_id, exc_info=True)
+                return True
+            except Exception as exc:  # noqa: BLE001
+                error = f"{type(exc).__name__}: {exc}"
+                with self._metrics_lock:
+                    self._counters["destroy_failed_total"] += 1
+                    self._destroy_retry[lease.container_id] = lease
+                    self._last_destroy_error = error
+                logger.error(
+                    "容器 %s 无法销毁（%s），已进入重试队列，下次看门狗/对账会再试",
+                    lease.short_id,
+                    error,
+                )
+                return False
+        if dirty:
+            logger.warning("容器 %s 已销毁（脏租约）", lease.short_id)
+        else:
+            logger.debug("容器 %s 已销毁（一次性租约）", lease.short_id)
+        return True
+
+    def retry_destroy_pending(self) -> int:
+        """重试销毁失败队列，返回本轮成功的数量（每轮最多 ``_DESTROY_RETRY_BATCH`` 个）。"""
+        with self._metrics_lock:
+            pending = list(self._destroy_retry.values())[:_DESTROY_RETRY_BATCH]
+        succeeded = 0
+        for lease in pending:
+            if self._try_destroy(lease):
+                with self._metrics_lock:
+                    self._destroy_retry.pop(lease.container_id, None)
+                succeeded += 1
+        if succeeded:
+            logger.info("重试销毁成功 %d 个容器", succeeded)
+        return succeeded
 
     def set_pressure_hook(self, hook: Callable[[], bool] | None) -> None:
         """池满时的回收回调：让管理器归还一个空闲会话的容器。"""
         self._pressure = hook
 
     # ------------------------------------------------------------------ 观测
+    def _bump(self, name: str, amount: int = 1) -> None:
+        with self._metrics_lock:
+            self._counters[name] = self._counters.get(name, 0) + amount
+
+    def metrics(self) -> dict[str, Any]:
+        """累计计数器快照（ADR-030）；池状态在 ``stats()`` 里，两者由 /api/metrics 合并。"""
+        with self._metrics_lock:
+            snapshot: dict[str, Any] = dict(self._counters)
+            snapshot["destroy_retry_pending"] = len(self._destroy_retry)
+            snapshot["last_destroy_error"] = self._last_destroy_error
+        return snapshot
+
     def wait_info(self, waited_s: float, timeout_s: float) -> WaitInfo:
         stats = self.stats()
         return WaitInfo(
@@ -506,9 +577,17 @@ class LeasePool:
             )
             lease.dead = True
             self.release(lease, discard=True)
+        if stale:
+            self._bump("reaped_total", len(stale))
+            # 顺手重试上一轮销毁失败的容器：被回收的容器同样可能删不掉
+            self.retry_destroy_pending()
         return len(stale)
 
     def _watchdog_loop(self) -> None:
         """回收"拿着容器但长时间没有心跳"的租约（线程死亡 / 轮次卡死）。"""
         while not self._shutdown.wait(_WATCHDOG_INTERVAL_S):
-            self.reap_stale()
+            try:
+                self.reap_stale()
+                self.retry_destroy_pending()
+            except Exception:  # noqa: BLE001 - 看门狗不能因为一次异常就退出
+                logger.warning("看门狗巡检失败", exc_info=True)

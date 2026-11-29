@@ -93,6 +93,15 @@ class SessionManager:
             return {"enabled": False}
         return self._pool.stats()
 
+    def pool_metrics(self) -> dict[str, Any]:
+        """池的累计计数器（ADR-030）；没有池/假池不支持时返回空 dict。"""
+        if self._pool is None:
+            return {}
+        metrics = getattr(self._pool, "metrics", None)
+        if metrics is None:
+            return {}
+        return metrics()
+
     # ------------------------------------------------------------------ 生命周期
     def _make_tracer(self, session_id: str) -> Any:
         return self._tracer_factory(session_id) if self._tracer_factory is not None else None

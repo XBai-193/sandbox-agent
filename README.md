@@ -695,7 +695,8 @@ uv run sandbox-agent-web --cleanup --yes  # 真正回收死实例残留
 | 方法     | 路径                                    | 说明              |
 | ------ | ------------------------------------- | --------------- |
 | GET    | `/api/health`                         | 存活探针：只回 `{"status":"ok"}`（免登录） |
-| GET    | `/api/health/detail`                  | 模型、密钥、会话/池/轮次指标（登录开启时需 cookie） |
+| GET    | `/api/health/detail`                  | 模型、密钥、会话/池/轮次指标 + 累计计数器（登录开启时需 cookie） |
+| GET    | `/api/metrics`                        | Prometheus 文本格式指标（登录开启时需 cookie，ADR-030） |
 | POST   | `/api/auth/register`                  | 注册（`auth_allow_registration=1` 时开放） |
 | POST   | `/api/auth/login`                     | 登录：`Set-Cookie`（HttpOnly + SameSite=Lax） |
 | POST   | `/api/auth/logout`                    | 登出（幂等）             |
@@ -710,6 +711,12 @@ uv run sandbox-agent-web --cleanup --yes  # 真正回收死实例残留
 | DELETE | `/api/sessions/{id}/files/{name}`     | 从会话移除文件（不删宿主副本，ADR-021） |
 | POST   | `/api/sessions/{id}/messages`         | 提问（SSE 流）       |
 | GET    | `/api/sessions/{id}/artifacts/{name}` | 下载/预览产物         |
+
+可观测性：`/api/metrics` 输出 Prometheus 文本格式（手写，不引第三方库，ADR-030）。池的累计量
+包括 `sandbox_pool_acquire_total`、`sandbox_pool_acquire_timeout_total`、
+`sandbox_pool_reaped_total`、`sandbox_pool_destroy_failed_total`；销毁失败还会进进程内重试队列
+（看门狗/对账周期重试，`sandbox_pool_destroy_retry_pending` 可观测）。计数是进程内的，重启清零；
+`/api/metrics` 与 `/api/health/detail` 同级暴露，**公网部署要由反代限制访问**。
 
 ### 13.2 为什么这样设计
 

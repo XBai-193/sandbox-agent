@@ -1145,3 +1145,60 @@ test_health_is_minimal`/`test_health_detail_reports_runtime`；`tests/test_serve
 `sandbox-agent.instance` 标签，`--cleanup` 预演报"保留活实例 21、删 0"且容器数不变；
 `--cleanup --yes` 只删 32 个死实例残留（含历史 ghost），活实例容器与 8000 端口 dev server
 的池容器均保留。第 6 次登录失败 429 + `Retry-After` 由单测覆盖。
+
+---
+
+## ADR-030 可观测性与销毁失败：手写 Prometheus 指标、失败进重试队列
+
+**背景**：P1 里两条与"出问题看不见"有关（差距分析 §3.6/§3.10）：
+
+- 池的状态只有 `/api/health` 一个出口，且它是探针端点；没有队列等待数、回收数、取用次数
+  这类累计量，池"为什么慢/为什么满"只能靠翻日志。规范 §6.6/§9 要求暴露
+  `containers_running/active_sessions/sessions_reaped_idle` 并接 Prometheus。
+- 销毁失败是静默的：`_destroy()` 里 `remove(force=True)` 再失败只打一条 warning，容器继续
+  留在宿主上——这正是"幽灵容器"的源头，也是 §4.6/§11 点名的反模式。
+
+**决策**：
+
+1. 不引 `prometheus_client`，在 `server/metrics.py` 手写 Prometheus 文本格式：本进程只有
+   十来个 gauge/counter，手写的依赖/注册表成本更低。指标名一次定稿、只增不改；label 值
+   转义 `\`、`"`、换行（抓取器对裸换行直接报解析错误）。
+2. 指标面：`sandbox_up`、`sandbox_sessions_active/max`、`sandbox_sessions_per_user_max`、
+   `sandbox_turns_running`、`sandbox_pool_enabled`、`sandbox_pool_containers{state=...}`、
+   `sandbox_pool_waiting/leases/max`、`sandbox_pool_acquire_total`、
+   `sandbox_pool_acquire_timeout_total`、`sandbox_pool_release_total`、
+   `sandbox_pool_reaped_total`、`sandbox_pool_destroy_failed_total`、
+   `sandbox_pool_destroy_retry_pending`，以及最近一次销毁错误的 `_info` 指标。
+3. 新路由 `/api/metrics`（`text/plain; version=0.0.4`）。它不在 `PUBLIC_PATHS` 里：登录
+   开启时需要 cookie，与 `/api/health/detail` 的可见性一致；登录关闭时公开。
+4. `LeasePool` 加累计计数器与销毁重试队列：销毁失败时 `destroy_failed_total += 1`、
+   记录 `last_destroy_error`、容器进 `_destroy_retry`；看门狗每 15s、`reap_stale()` 之后与
+   `close()` 时各重试一轮（每轮最多 8 个），成功后出队。失败仍然不抛异常——它发生在归还
+   路径上，抛出去会把正常轮次结束变成 500。
+5. `health/detail` 增加 `pool_counters`（与 `/api/metrics` 同源），现场排障不必记两个端点。
+
+**代价**：
+
+- 计数是**进程内**的，重启清零；没有直方图/分位数（按需要再加 `_sum/_count` 或改成
+  histogram）。这对"单进程 + 自建脚本"的部署足够，企业级接入要换成带后端的方案。
+- `/api/metrics` 与 `/api/health/detail` 同级暴露：反代若把整个 `/api` 暴露到公网，仍需在
+  网关层做访问控制（README §13 已有说明）。
+- `_info` 指标把异常摘要放进 label，理论上每次错误都产生新序列；对本项目"错误罕见且需要
+  人看"的规模可接受，指标名稳定、label 值变化不影响 Grafana 面板。
+
+**否决**：
+
+- 直接引入 `prometheus_client`：只为十来个指标增加依赖与全局注册表，还会让测试互相污染；
+  手写文本更符合本项目"单进程、无外部依赖"的取向。
+- 把指标塞进 `/api/health` 的返回体（旧做法）：免登录端点暴露部署细节的问题刚在 ADR-029
+  修掉，不能又加回去。
+- 销毁失败改为抛异常 / 阻塞重试：归还路径上的异常会放大成会话失败；阻塞重试会把一次
+  Docker 抖动变成请求超时。异步队列 + 计数上报是更稳的折中。
+- 用 `docker ps` 定期全量对账代替进程内重试：对账是"实例级"的（ADR-029），单个容器销毁
+  失败先在本进程内重试，跨进程残留仍由对账兜底，两者互补。
+
+**验证**：`tests/test_server_metrics.py`（文本格式逐行匹配抓取器语法、关键指标族在场、租约
+与计数联动、无池时 `pool_enabled 0`）；`tests/test_server_auth.py::test_metrics_requires_login`
+（未登录 401、登录后 200）；`tests/test_pool_unit.py::test_metrics_counters_track_lease_lifecycle`
+（acquire/超时/归还/看门狗回收四类计数）与 `test_destroy_failure_enters_retry_queue`
+（销毁与兜底删除都失败 → 计数 1、错误摘要入指标、重试成功后出队）。

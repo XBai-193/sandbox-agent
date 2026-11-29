@@ -53,6 +53,8 @@ from .instances import (
     reconcile_containers,
 )
 from .manager import SessionCapacityError, SessionManager, WebSession
+from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
+from .metrics import render_prometheus
 
 logger = logging.getLogger(__name__)
 
@@ -381,7 +383,21 @@ def create_app(
             "max_sessions_per_user": settings.max_sessions_per_user,
             "running_turns": manager.running_turns(),
             "pool": manager.pool_stats(),
+            "pool_counters": manager.pool_metrics(),
         }
+
+    @app.get("/api/metrics")
+    def metrics() -> Response:
+        """Prometheus 文本格式指标；登录开启时 middleware 会要求 cookie（ADR-030）。"""
+        body = render_prometheus(
+            pool_stats=manager.pool_stats(),
+            pool_metrics=manager.pool_metrics(),
+            sessions=manager.count,
+            max_sessions=settings.max_sessions,
+            max_sessions_per_user=settings.max_sessions_per_user,
+            turns=manager.running_turns(),
+        )
+        return Response(content=body, media_type=METRICS_CONTENT_TYPE)
 
     # ------------------------------------------------------------------ 登录
     @app.get("/api/auth/me")

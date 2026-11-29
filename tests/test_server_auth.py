@@ -283,3 +283,17 @@ def test_login_backoff_after_repeated_failures(settings: Settings) -> None:
         "/api/auth/login", json={"username": "bob", "password": "password123"}
     )
     assert other.status_code == 401
+
+
+# --------------------------------------------------------------------------- 指标鉴权（ADR-030）
+def test_metrics_requires_login(settings: Settings) -> None:
+    """指标暴露部署细节，和 health/detail 同级：登录开启时未登录不可见。"""
+    marked = settings.model_copy(update={"auth_enabled": True, "pool_enabled": False})
+    client = TestClient(create_app(marked))
+    assert client.get("/api/metrics").status_code == 401
+
+    _signup(client)
+    response = client.get("/api/metrics")
+    assert response.status_code == 200
+    assert response.text.startswith("# HELP sandbox_up ")
+    assert "sandbox_pool_enabled 0" in response.text

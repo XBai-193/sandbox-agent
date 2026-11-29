@@ -267,3 +267,75 @@ def test_close_sweeps_orphans_of_this_instance(settings: Settings, fake_pool: Fa
     assert all(item.removed for item in orphans)
     label = client.containers.filters[-1]["label"]
     assert label.startswith("sandbox-agent.instance=")
+
+
+def test_metrics_counters_track_lease_lifecycle(settings: Settings, fake_pool: FakePool) -> None:
+    """acquire / 排队超时 / 归还 / 看门狗回收各有一条累计计数（ADR-030）。"""
+    pool = _pool(settings, fake_pool)
+    try:
+        held = pool.acquire("s1")
+        with pytest.raises(LeaseTimeout):
+            pool.acquire("s2", timeout_s=0.3)
+        pool.release(held)
+
+        stale = pool.acquire("s3")
+        assert pool.reap_stale(now=time.time() + 10_000) == 1
+        assert not pool.is_live(stale)
+
+        metrics = pool.metrics()
+        assert metrics["acquire_total"] == 2
+        assert metrics["acquire_timeout_total"] == 1
+        assert metrics["release_total"] == 2  # 显式归还 + 看门狗回收
+        assert metrics["reaped_total"] == 1
+        assert metrics["destroy_failed_total"] == 0
+        assert metrics["destroy_retry_pending"] == 0
+        assert metrics["last_destroy_error"] is None
+    finally:
+        pool.close()
+
+
+class _FlakyDestroyPool(FakePool):
+    """``_destroy_container`` 与兜底 ``container.remove`` 都会失败，可开关。"""
+
+    def __init__(self) -> None:
+        super().__init__(capacity=1)
+        self.fail = True
+
+    def acquire(self):  # type: ignore[override]
+        item = super().acquire()
+        owner = self
+
+        class _Container:
+            def remove(self, force: bool = False) -> None:
+                if owner.fail:
+                    raise RuntimeError("simulated force-remove failure")
+
+        item.container = _Container()
+        return item
+
+    def _destroy_container(self, item) -> None:  # type: ignore[override]
+        if self.fail:
+            raise RuntimeError("simulated destroy failure")
+        super()._destroy_container(item)
+
+
+def test_destroy_failure_enters_retry_queue(settings: Settings) -> None:
+    """销毁失败不能静默：计数 + 错误摘要 + 进重试队列，下一轮重试成功后清空。"""
+    fake = _FlakyDestroyPool()
+    pool = _pool(settings, fake)
+    try:
+        lease = pool.acquire("s1")
+        pool.release(lease)
+
+        metrics = pool.metrics()
+        assert metrics["destroy_failed_total"] == 1
+        assert metrics["destroy_retry_pending"] == 1
+        assert "simulated force-remove failure" in metrics["last_destroy_error"]
+
+        fake.fail = False
+        assert pool.retry_destroy_pending() == 1
+        metrics = pool.metrics()
+        assert metrics["destroy_retry_pending"] == 0
+        assert fake.destroyed == [lease.pooled]
+    finally:
+        pool.close()
