@@ -50,6 +50,9 @@ WORK_DIR = "/sandbox/work"
 OUT_DIR = "/sandbox/out"
 # 技能脚本单独放一处：它不是用户数据，换租后要按宿主版本整棵覆盖回容器
 SKILLS_DIR = "/sandbox/skills"
+# 归档 API（put_archive/get_archive）只认容器的可写层，看不见 tmpfs 挂载点，
+# 所以和 /sandbox/{data,work,out} 这些 tmpfs 目录换文件时，先在这个层目录中转再搬。
+TRANSFER_DIR = "/sandbox/state/.transfer"
 
 # 退出码语义（与 shell 惯例对齐，便于模型理解）
 EXIT_OK = 0
@@ -365,7 +368,9 @@ class SandboxRuntime:
 
     def _ensure_dirs(self) -> None:
         assert self._session is not None
-        self._session.execute_command(f"mkdir -p {DATA_DIR} {WORK_DIR} {OUT_DIR} {SKILLS_DIR}")
+        self._session.execute_command(
+            f"mkdir -p {DATA_DIR} {WORK_DIR} {OUT_DIR} {SKILLS_DIR} {TRANSFER_DIR}"
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -453,10 +458,49 @@ class SandboxRuntime:
 
         容器内执行用户是 uid 1000，而 ``put_archive`` 落盘的属主是 root、权限位来自
         tar 成员——不放宽的话，Linux 宿主上读不读得到取决于部署机的 umask。
+
+        另外 ``/sandbox/{data,work,out}`` 是 tmpfs：Docker 的 ``put_archive`` 写的是
+        容器可写层，写进这些路径会被挂载点盖住（``ls`` 看不到），所以先写层里的中转目录，
+        再由容器用户 ``mv`` 搬到目标位置。
         """
         assert self._session is not None
         _relax_permissions(host_path)
-        self._session.copy_to_runtime(str(host_path), remote)
+        staged = f"{TRANSFER_DIR}/{Path(remote).name}"
+        self._session.execute_command(f"mkdir -p {shlex.quote(TRANSFER_DIR)}")
+        self._session.copy_to_runtime(str(host_path), staged)
+        self._move_container_file(staged, remote)
+
+    def _move_container_file(self, source: str, dest: str) -> None:
+        """容器内搬移文件（跨 tmpfs / 可写层都行），失败即视为沙箱不可用。"""
+        assert self._session is not None
+        parent = str(Path(dest).parent)
+        script = f"mkdir -p {shlex.quote(parent)} && mv -f {shlex.quote(source)} {shlex.quote(dest)}"
+        # llm-sandbox 的 execute_command 不做 shell 解析，复合命令要自己交给 sh。
+        result = self._session.execute_command(f"/bin/sh -c {shlex.quote(script)}")
+        if result.exit_code != 0:
+            detail = (result.stderr or result.stdout or "").strip()[:200]
+            raise SandboxUnavailable(f"容器内搬移文件失败：{detail}")
+
+    def _read_container_file(self, remote: str, local: Path) -> None:
+        """把容器里的文件拉回宿主，绕开「归档 API 看不见 tmpfs」的限制。
+
+        先 ``cp`` 到可写层里的中转目录（原文件留在原处，供同一会话后续步骤继续读），
+        再用 ``copy_from_runtime`` 拉回；单个产物最大 ``max_artifact_mb``，中转开销可忽略。
+        """
+        assert self._session is not None
+        staged = f"{TRANSFER_DIR}/artifact.tmp"
+        script = (
+            f"mkdir -p {shlex.quote(TRANSFER_DIR)} && cp -f {shlex.quote(remote)} {shlex.quote(staged)}"
+        )
+        # llm-sandbox 的 execute_command 不做 shell 解析，复合命令要自己交给 sh。
+        result = self._session.execute_command(f"/bin/sh -c {shlex.quote(script)}")
+        if result.exit_code != 0:
+            detail = (result.stderr or result.stdout or "").strip()[:200]
+            raise SandboxUnavailable(f"暂存产物失败：{detail}")
+        try:
+            self._session.copy_from_runtime(staged, str(local))
+        finally:
+            self._session.execute_command(f"rm -f {shlex.quote(staged)}")
 
     def sync_uploads(self, uploads: dict[str, StagedFile] | None = None) -> list[str]:
         """把会话登记过、但还没进容器的文件补齐（幂等）。
@@ -911,7 +955,7 @@ class SandboxRuntime:
             local = self._artifacts_dir / relative
             local.parent.mkdir(parents=True, exist_ok=True)
             try:
-                self._session.copy_from_runtime(remote, str(local))
+                self._read_container_file(remote, local)
             except Exception as exc:  # noqa: BLE001 - 单个产物失败不应毁掉整次执行
                 logger.warning("拉取产物失败 %s: %s", remote, exc)
                 continue

@@ -259,11 +259,19 @@ sandbox-agent/
 runtime_configs = {
     "user": "sandbox",                          # 容器内非 root（覆盖上游硬编码的 root），见下
     "network_mode": "none",                     # 完全断网：注入的代码无法外传数据
-    "mem_limit": "2g",                          # 内存上限
+    "mem_limit": "3g",                          # 内存上限（tmpfs 占用也计入）
+    "memswap_limit": "3g",                      # swap 与内存同额＝实际禁用 swap
+    "nano_cpus": 2_000_000_000,                 # CPU 配额（2 核），防单容器吃满宿主
     "pids_limit": 256,                          # 限制 fork 炸弹
+    "ulimits": [fsize=256MB, nofile=1024],      # 单文件 / 打开文件数兜底
     "cap_drop": ["ALL"],                        # 丢弃 CHOWN/NET_RAW/SYS_ADMIN...
     "security_opt": ["no-new-privileges:true"],  # 阻断 setuid 提权
-    "tmpfs": {"/tmp": "rw,nosuid,size=128m"},   # 临时目录限容
+    "tmpfs": {                                  # 磁盘配额：写超在容器内就是 ENOSPC
+        "/tmp": "rw,nosuid,size=128m",
+        "/sandbox/data": "rw,nosuid,nodev,mode=1777,size=512m",
+        "/sandbox/work": "rw,nosuid,nodev,mode=1777,size=512m",
+        "/sandbox/out": "rw,nosuid,nodev,mode=1777,size=256m",
+    },
     "init": True,                               # tini 回收僵尸进程
     "labels": {"sandbox-agent": "runtime", "sandbox-agent.pool": "1"},
 }
@@ -271,6 +279,28 @@ runtime_configs = {
 
 > 池容器与 CLI 自建容器共用同一份 `runtime_configs()`（`sandbox/pool.py`），  
 > 只有池容器多一个 `sandbox-agent.pool=1` 标签，方便运维区分。
+
+资源参数全部来自 `Settings`，一处定义、两处共用（ADR-028）：
+
+| 环境变量                          | 默认  | 含义                                                    |
+| ----------------------------- | --- | ----------------------------------------------------- |
+| `SANDBOX_AGENT_MEM_LIMIT`     | 3g  | 每容器内存上限（tmpfs 占用也计入），swap 与它同额                       |
+| `SANDBOX_AGENT_CPU_LIMIT`     | 2.0 | 每容器 CPU 核数，换算成 Docker 的 `nano_cpus`                   |
+| `SANDBOX_AGENT_PIDS_LIMIT`    | 256 | 每容器进程数上限，防 fork 炸弹                                     |
+| `SANDBOX_AGENT_TMPFS_DATA_MB` | 512 | `/sandbox/data` 容量下限；实际取 `max(本值, 2×MAX_UPLOAD_MB)`   |
+| `SANDBOX_AGENT_TMPFS_WORK_MB` | 512 | `/sandbox/work` 容量                                    |
+| `SANDBOX_AGENT_TMPFS_OUT_MB`  | 256 | `/sandbox/out` 容量                                     |
+| `SANDBOX_AGENT_FSIZE_LIMIT_MB` | 256 | 单文件大小上限（`ulimit fsize`），防一次 `df.to_csv` 写爆             |
+| `SANDBOX_AGENT_NOFILE_LIMIT`  | 1024 | 打开文件数上限（`ulimit nofile`）                              |
+
+**为什么 `/sandbox/{data,work,out}` 是 tmpfs（磁盘配额）**：容器可写层本身没有配额，  
+一段循环写 10GB 就能把宿主磁盘写满，而磁盘耗尽会波及同机所有租户。改成 tmpfs 后超限  
+直接变成容器内的 `ENOSPC`（个别超大单文件会先撞 `fsize`，报 `EFBIG`），模型能看懂并改写。  
+两个代价：① tmpfs 页计入 cgroup 内存，所以 `MEM_LIMIT` 默认抬到 3g，否则"能写多少文件"  
+和"能用多少内存"互相挤占；② 容器 restart 会清空 tmpfs——这与"每次租借都重置"的语义一致。  
+副作用是 Docker 归档 API（`put_archive`/`get_archive`）**只认可写层、看不见 tmpfs**：  
+上传文件与产物回传都要先落到 `/sandbox/state/.transfer` 再 `mv`/`cp` 进出，见 `runtime.py`  
+的 `_copy_to_runtime` / `_read_container_file`。
 
 ### 5.2.1 池配置
 
@@ -285,7 +315,8 @@ runtime_configs = {
 | `SANDBOX_AGENT_POOL_REUSE_LIMIT`       | 50  | 仅复用模式：同一容器用多少次后换新             |
 
 > `MEM_LIMIT` 是**每容器**上限：`POOL_SIZE × MEM_LIMIT` 只是理论上限，  
-> 不是实际占用；开发机建议 `MEM_LIMIT=1g`、`POOL_SIZE=4`。
+> 不是实际占用；`MEM_LIMIT` 默认 3g 是因为 tmpfs 页也算进这个额度。开发机可以把  
+> `MEM_LIMIT` 降到 1g 并把 `POOL_SIZE` 调小（如 4），或用 `TMPFS_WORK_MB` 等单独收紧。
 
 **为什么容器内是非 root 用户**：llm-sandbox 的 Docker 后端建容器时把用户硬编码为 `root`  
 （`docker.py` 里 `"user": "root"`），但它随后 `container_config.update(runtime_configs)`，  

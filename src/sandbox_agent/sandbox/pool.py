@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from docker.errors import NotFound
+from docker.types import Ulimit
 from llm_sandbox.const import SandboxBackend
 from llm_sandbox.pool import (
     ExhaustionStrategy,
@@ -59,6 +60,39 @@ class LeaseTimeout(PoolUnavailable):
 CONTAINER_USER = "sandbox"
 
 
+def _memory_tmpfs(settings: Settings) -> dict[str, str]:
+    """把 ``/sandbox/{data,work,out}`` 挂成有容量上限的 tmpfs。
+
+    容器的可写层本身没有配额：一段 ``df.to_csv("/sandbox/work/x.csv")`` 或一次把
+    目录复制两遍就能把宿主磁盘写满，而磁盘耗尽会同时影响同机所有租户。tmpfs 的容量
+    在这里由配置派生，写超就 ENOSPC——代价是这些目录计入 cgroup 内存（``mem_limit``
+    默认因此抬到 3g），并且容器 restart 后内容清空（与 reset 语义一致）。
+
+    ``data`` 的容量跟上传配额联动，避免合法上传被挡在门外；``mode=1777`` 是必要的：
+    tmpfs 的挂载点会覆盖镜像里那几个目录的属主/权限，不给写位 uid 1000 就没法写。
+    """
+    data_mb = max(settings.tmpfs_data_mb, 2 * settings.max_upload_mb)
+    flags = "rw,nosuid,nodev,mode=1777"
+    return {
+        "/tmp": "rw,nosuid,size=128m",
+        "/sandbox/data": f"{flags},size={data_mb}m",
+        "/sandbox/work": f"{flags},size={settings.tmpfs_work_mb}m",
+        "/sandbox/out": f"{flags},size={settings.tmpfs_out_mb}m",
+    }
+
+
+def _ulimits(settings: Settings) -> list[Ulimit]:
+    """``fsize`` 兜住「一个文件写爆磁盘」，``nofile`` 兜住句柄泄漏。
+
+    这两个值都不受 tmpfs 容量保护（``/tmp``、可写层仍是自由空间），所以单列。
+    """
+    fsize = settings.fsize_limit_mb * 1024 * 1024
+    return [
+        Ulimit(name="fsize", soft=fsize, hard=fsize),
+        Ulimit(name="nofile", soft=settings.nofile_limit, hard=settings.nofile_limit),
+    ]
+
+
 def runtime_configs(
     settings: Settings,
     *,
@@ -71,6 +105,10 @@ def runtime_configs(
     切到 uid 1000 后 ``cap_drop: ALL`` 就够用了，不再需要 ``DAC_OVERRIDE`` 去绕过
     属主为 uid 1000 的目录权限位（ADR-005 的前提随之失效，见 ADR-027）。
     配套改动：上传文件放宽到 0644、runner 脚本由容器用户自己写（见 runtime/kernel）。
+
+    关于资源：内存/PID 之外补齐 CPU、swap 与磁盘三维（ADR-028）。
+    ``memswap_limit`` 与 ``mem_limit`` 同额，否则 OOM 会推迟到 swap 耗尽之后；
+    ``/sandbox/{data,work,out}`` 用 tmpfs 限容，超限在容器内就是 ENOSPC。
     """
     labels = {"sandbox-agent": "runtime"}
     if pooled:
@@ -82,13 +120,17 @@ def runtime_configs(
         "user": CONTAINER_USER,
         "network_mode": settings.network_mode,
         "mem_limit": settings.mem_limit,
+        # swap 与内存同额＝实际禁用 swap：容量判断要封顶，不能靠换页把超卖拖成宿主抖动
+        "memswap_limit": settings.mem_limit,
+        "nano_cpus": int(settings.cpu_limit * 1_000_000_000),
         "pids_limit": settings.pids_limit,
+        "ulimits": _ulimits(settings),
         "cap_drop": ["ALL"],
         "security_opt": ["no-new-privileges:true"],
         # 注：不用 read_only=True——Docker 的 archive API 会拒绝向只读根写入，
-        # 而 llm-sandbox 用 put_archive 往 /sandbox/data 传文件（即使该路径是 tmpfs）。
+        # 而 llm-sandbox 用 put_archive 传文件（先写 /sandbox/state/.transfer 再搬进 tmpfs）。
         # 租户隔离改由「每次租借重启容器 + 清目录 + venv 指纹校验」实现。
-        "tmpfs": {"/tmp": "rw,nosuid,size=128m"},
+        "tmpfs": _memory_tmpfs(settings),
         "init": True,
         "labels": labels,
     }

@@ -91,7 +91,25 @@ class FakeContainerSession:
         if command.startswith("stat -c %s"):
             remote = command.split()[-1].strip("'\"")
             return SimpleNamespace(exit_code=0, stdout=str(self.sizes.get(remote, 0)), stderr="")
+        # 真实实现先把文件 put_archive 到 /sandbox/state/.transfer，再用 mv 搬进 tmpfs；
+        # 这里把 cop 记录的目的地改写成最终路径，测试继续按「文件最终落在哪」断言。
+        self._apply_move(command)
         return SimpleNamespace(exit_code=0, stdout="", stderr="")
+
+    def _apply_move(self, command: str) -> None:
+        if "mv -f " not in command:
+            return
+        tail = command.split("mv -f ", 1)[1]
+        parts = tail.split()
+        if len(parts) < 2:
+            return
+        source, dest = parts[0].strip("'\""), parts[1].strip("'\"")
+        for index, (host, remote) in enumerate(self.copied):
+            if remote == source:
+                self.copied[index] = (host, dest)
+                self.sizes[dest] = self.sizes.pop(source, 0)
+                break
+
 
     def copy_to_runtime(self, source: str, remote: str) -> None:
         self.copied.append((source, remote))

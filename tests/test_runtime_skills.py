@@ -113,7 +113,7 @@ def test_skill_copy_failure_is_not_fatal(
     original = FakeContainerSession.copy_to_runtime
 
     def flaky(self: FakeContainerSession, source: str, remote: str) -> None:
-        if "/sandbox/skills/" in remote:
+        if remote.startswith("/sandbox/state/.transfer/"):
             raise OSError("disk full")
         original(self, source, remote)
 

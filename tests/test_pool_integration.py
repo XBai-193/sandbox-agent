@@ -151,3 +151,66 @@ def test_uploads_are_replayed_on_new_lease(
     finally:
         session.close()
         pool.close()
+
+
+def test_container_has_cpu_swap_and_tmpfs_limits(
+    settings: Settings, docker_ready: None
+) -> None:
+    """真实容器上核对 CPU / swap / 磁盘三维，以及容量是否真的生效。
+
+    单测只能断言「我们传了什么」，这里断言 Docker 收下并落地了什么：
+    ``HostConfig`` 里的 ``NanoCpus`` / ``MemorySwap`` / ``Ulimits`` / ``Tmpfs``，
+    再在容器内 ``df`` 并尝试写超，确认 ENOSPC 而不是默默写进宿主磁盘。
+    """
+    docker = pytest.importorskip("docker")
+    client = docker.from_env()
+    tuned = settings.model_copy(
+        update={
+            "pool_size": 1,
+            "pool_prewarm": 0,
+            "pool_acquire_timeout_s": 30,
+            "cpu_limit": 1.5,
+            "mem_limit": "2g",
+            "tmpfs_work_mb": 128,
+        }
+    )
+    pool = LeasePool(tuned)
+    pool.start()
+    session = Session.create(tuned, pool=pool)
+    try:
+        session.ensure_runtime()
+        container_id = session.runtime.stats["lease"]["container"]
+        host = client.containers.get(container_id).attrs["HostConfig"]
+
+        assert host["NanoCpus"] == 1_500_000_000, host["NanoCpus"]
+        assert host["Memory"] == 2 * 1024**3
+        assert host["MemorySwap"] == host["Memory"], "swap 必须与内存同额，否则 OOM 判定会被换页推迟"
+        assert host["PidsLimit"] == tuned.pids_limit
+
+        ulimits = {item["Name"]: item for item in host["Ulimits"]}
+        assert ulimits["fsize"]["Soft"] == tuned.fsize_limit_mb * 1024 * 1024
+        assert ulimits["nofile"]["Soft"] == tuned.nofile_limit
+
+        tmpfs = host["Tmpfs"]
+        assert "size=128m" in tmpfs["/sandbox/work"]
+        assert f"size={max(tuned.tmpfs_data_mb, 2 * tuned.max_upload_mb)}m" in tmpfs["/sandbox/data"]
+
+        probe = session.runtime.execute(
+            "import shutil\n"
+            "print(shutil.disk_usage('/sandbox/work').total)\n"
+            "try:\n"
+            "    with open('/sandbox/work/big.bin', 'wb') as fh:\n"
+            "        fh.write(b'x' * (200 * 1024 * 1024))\n"
+            "    print('WROTE')\n"
+            "except OSError as exc:\n"
+            "    print('ERRNO', exc.errno)\n"
+        )
+        assert probe.exit_code == 0, probe.stderr
+        first_line = probe.stdout.strip().splitlines()[0]
+        total_mb = int(first_line) / 1024 / 1024
+        assert 120 <= total_mb <= 128, f"/sandbox/work 容量异常：{total_mb}MB"
+        assert "ERRNO 28" in probe.stdout, "写超 tmpfs 必须报 ENOSPC(28)"
+        assert "WROTE" not in probe.stdout
+    finally:
+        session.close()
+        pool.close()

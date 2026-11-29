@@ -1020,3 +1020,58 @@ test_runner_script_is_written_by_container_user` 与 `..._write_failure_raises`�
 pandas 可读、技能脚本经 `runpy` 可执行、多轮会话变量连续、产物正常回写、会话关闭后容器被销毁。
 本次未改 `Dockerfile`，未重建镜像即通过；Linux 宿主在严格 umask 下的 tar 成员权限由
 `_relax_permissions()` 兜底（Windows 宿主实测落成 0666）。
+
+## ADR-028 资源五维落地：CPU、swap、磁盘配额与 tmpfs 中转
+
+**背景**：规范要求容器在内存、CPU、PID、磁盘、时长五个维度都有上限（MUST）。现状只有内存
+与 PID：`runtime_configs()` 没传 `nano_cpus`，容器能跑满宿主所有核；没传 `memswap_limit`，
+`mem_limit=2g` + 宿主 swap 会把 OOM 判定推迟到换页抖动之后；`/sandbox/{data,work,out}`
+落在容器可写层，写入完全没有配额——一段循环写 10GB 就能把宿主磁盘写满，波及同机所有租户
+（差距分析 P0-2）。
+
+**决策**：
+
+1. `Settings` 新增 `cpu_limit`（默认 2.0，`gt=0, le=32`）→ `nano_cpus=int(cpu_limit*1e9)`；
+   不用 `cpu_shares`（相对权重，不封顶）。
+2. `memswap_limit = mem_limit`：swap 与内存同额即实际禁用 swap，容量判断只设一个数。
+3. `/sandbox/{data,work,out}` 改挂 tmpfs，容量由 `Settings` 派生：`data = max(tmpfs_data_mb,
+   2×max_upload_mb)`（跟上传配额联动）、`work = tmpfs_work_mb`、`out = tmpfs_out_mb`；
+   选项带 `nosuid,nodev,mode=1777`——挂载点会盖掉镜像里的属主/权限，不给 `1777` 就 uid 1000
+   写不进。写超在容器内表现为 `ENOSPC`。
+4. `ulimits`：`fsize=fsize_limit_mb`（防单个文件写爆配额，实测先于 tmpfs 容量触发，报
+   `EFBIG`）、`nofile=nofile_limit`（防句柄泄漏）。
+5. `mem_limit` 默认从 `2g` 抬到 `3g`：tmpfs 页计入 cgroup 内存，不抬会把"能写多少磁盘"
+   与"能用多少内存"挤在一起。
+6. 不用 `storage_opt`（overlay2 只在 xfs+pquota / devicemapper 上生效，跨平台不可移植，
+   配了不生效比不配更危险）。
+
+**代价**：
+
+- **归档 API 看不见 tmpfs**：`put_archive`/`get_archive` 只作用于容器可写层，写进 tmpfs
+  挂载点会被盖住。因此 `runtime._copy_to_runtime()` 先把宿主文件 `put_archive` 到
+  `/sandbox/state/.transfer`，再用容器用户 `mv` 进 tmpfs；产物回传反过来 `cp` 到该目录
+  再 `get_archive`（原文件留在 `/sandbox/out`，同一会话后续代码仍可读）。每次文件搬运多一次
+  exec（单文件约几十 ms）。中转目录在租借重置时被 `_RESET_SCRIPT` 一并清掉。
+- tmpfs 内容随容器 restart 清空——与"每次租借重置"一致，但复用模式下的"中间产物跨轮保留"
+  依赖 tmpfs，restart 后即失；这是有意的取舍。
+- OOM（内存超限）会杀掉容器内内核：当前一轮表现为 `exit_code=124` 超时 + "内核可能处于未知
+  状态"提示，变量丢失、需要重跑；实测另一会话不受影响（隔离生效）。
+- `fsize` 是单文件兜底而非总量控制：写很多小文件仍会先撞 tmpfs 容量，报 `ENOSPC`。
+
+**否决**：
+
+- 只给 `/sandbox/work` 挂 tmpfs、data/out 保持可写层：上传（put_archive 直写 data）与产物
+  回传（get_archive 直读 out）不需要额外改动，但"输入/交付目录无配额"这一半风险仍在。
+- 用 exec + stdin 传大文件替代 put_archive：`docker-py` 的 `exec_run` 不支持 stdin，
+  自定义 `APIClient` exec socket 改动面大；而 argv 传 base64 受 Linux `MAX_ARG_STRLEN`
+  128KB 限制，50MB 上传要几百次 exec。中转目录方案改动最小。
+- 挂宿主目录做配额卷：违反 P2/MUST NOT bind-mount，且宿主侧配额同样不可移植。
+
+**验证**：`tests/test_pool_unit.py::test_runtime_configs_limits_cpu_swap_and_disk`、
+`..._data_tmpfs_follows_upload_quota`（配置快照）；`tests/test_pool_integration.py::
+test_container_has_cpu_swap_and_tmpfs_limits`（真实容器 inspect `HostConfig` 的
+`NanoCpus/MemorySwap/Ulimits/Tmpfs`，容器内 `statvfs` 核对容量，写 200MB 进 128MB
+`/sandbox/work` 断言 `ENOSPC`）。手工复核：`df` 显示 data/work/out = 512/512/256MB、`/tmp`
+128MB；`fsize`=(256MB,256MB)、`nofile`=(1024,1024)；600MB 单文件写 work 报 `EFBIG`；
+512m 容器里分配 1GB 的内核被 OOM 杀掉、另一会话正常执行。整套 `-m "not pg"` = 489 passed /
+12 skipped；`-m sandbox` 全绿。

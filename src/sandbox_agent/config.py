@@ -108,8 +108,24 @@ class Settings(BaseSettings):
         default="none",
         description="none=完全断网（默认）；bridge=允许出网，仅用于调试",
     )
-    mem_limit: str = Field(default="2g")
-    pids_limit: int = Field(default=256, ge=32)
+    mem_limit: str = Field(
+        default="3g", description="每容器内存上限（tmpfs 占用也计入）；swap 与它同额，见 memswap_limit"
+    )
+    cpu_limit: float = Field(
+        default=2.0, gt=0, le=32, description="每容器 CPU 配额（核数），换算成 Docker 的 nano_cpus"
+    )
+    pids_limit: int = Field(default=256, ge=32, description="每容器进程数上限，防 fork 炸弹")
+    tmpfs_data_mb: int = Field(
+        default=512,
+        ge=64,
+        description="/sandbox/data 的 tmpfs 容量下限（MB）；实际上限取 max(本值, 2×max_upload_mb)",
+    )
+    tmpfs_work_mb: int = Field(default=512, ge=64, description="/sandbox/work 的 tmpfs 容量（MB）")
+    tmpfs_out_mb: int = Field(default=256, ge=64, description="/sandbox/out 的 tmpfs 容量（MB）")
+    fsize_limit_mb: int = Field(
+        default=256, ge=1, description="单文件大小上限（ulimit fsize，MB）：防一次 df.to_csv 写爆配额"
+    )
+    nofile_limit: int = Field(default=1024, ge=64, description="每进程打开文件数上限（ulimit nofile）")
     cell_timeout_s: int = Field(default=90, ge=5, le=600, description="单次代码执行超时（秒）")
     session_ttl_s: int = Field(
         default=3600,

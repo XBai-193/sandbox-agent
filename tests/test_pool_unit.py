@@ -190,6 +190,41 @@ def test_runtime_configs_runs_as_non_root(settings: Settings) -> None:
     assert cfg["labels"]["sandbox-agent.instance"] == "abc123"
 
 
+def test_runtime_configs_limits_cpu_swap_and_disk(settings: Settings) -> None:
+    """资源五维里 CPU / swap / 磁盘必须在运行时配置里落到 Docker。
+
+    断言的是 ``Settings → runtime_configs`` 的映射：这里也是配置快照，
+    「抬了 mem_limit 忘了同步 tmpfs 容量」这类各改各的会被当场发现。
+    """
+    cfg = runtime_configs(settings)
+    assert cfg["nano_cpus"] == int(settings.cpu_limit * 1_000_000_000)
+    # swap 与内存同额＝实际禁 swap：不能靠宿主换页把内存超卖拖成抖动
+    assert cfg["memswap_limit"] == cfg["mem_limit"] == settings.mem_limit
+
+    tmpfs = cfg["tmpfs"]
+    assert tmpfs["/tmp"] == "rw,nosuid,size=128m"
+    for key in ("/sandbox/data", "/sandbox/work", "/sandbox/out"):
+        assert "size=" in tmpfs[key]
+    assert "mode=1777" in tmpfs["/sandbox/data"]  # 挂载点必须让 uid 1000 能写
+    assert "nosuid" in tmpfs["/sandbox/work"] and "nodev" in tmpfs["/sandbox/work"]
+    assert f"size={max(settings.tmpfs_data_mb, 2 * settings.max_upload_mb)}m" in tmpfs["/sandbox/data"]
+    assert f"size={settings.tmpfs_work_mb}m" in tmpfs["/sandbox/work"]
+    assert f"size={settings.tmpfs_out_mb}m" in tmpfs["/sandbox/out"]
+
+    ulimits = {item["Name"]: item for item in cfg["ulimits"]}
+    assert ulimits["fsize"]["Soft"] == settings.fsize_limit_mb * 1024 * 1024
+    assert ulimits["nofile"]["Soft"] == settings.nofile_limit
+
+
+def test_runtime_configs_data_tmpfs_follows_upload_quota(settings: Settings) -> None:
+    """``/sandbox/data`` 容量取 ``max(配置下限, 2×上传上限)``：上传配额放大后不能被磁盘卡住。"""
+    tight = settings.model_copy(update={"max_upload_mb": 10, "tmpfs_data_mb": 512})
+    assert "size=512m" in runtime_configs(tight)["tmpfs"]["/sandbox/data"]
+
+    large = settings.model_copy(update={"max_upload_mb": 800, "tmpfs_data_mb": 512})
+    assert "size=1600m" in runtime_configs(large)["tmpfs"]["/sandbox/data"]
+
+
 def test_close_marks_pool_closed(settings: Settings, fake_pool: FakePool) -> None:
     pool = _pool(settings, fake_pool)
     pool.close()

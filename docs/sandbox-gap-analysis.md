@@ -24,15 +24,17 @@
 | P0-4 | `/api/health` 未鉴权却暴露模型/密钥/负载 | `server/auth.py:44-52` 把它列进 `PUBLIC_PATHS`；`server/app.py:364-374` 回 `model/base_url/has_key/sessions/pool` | 公开面只留 `{status}`，详情挪到需登录的 `/api/health/detail`（§3.4） |
 | P0-5 | `--cleanup` 无差别强删**全机**沙箱容器 | `server/app.py:757-771` 只按 `label=sandbox-agent=runtime` 全量 `remove(force=True)`；`pool.py:73` 明明打了 instance 标签却没用 | 活跃实例心跳 + 只删死实例容器 + 默认 dry-run（§3.5） |
 
-**如果只做一件事**：做 P0-1。因为它直接推翻了 `README.md:13` 安全表里"非 root 镜像"的承诺，而规范 §5.4 把"非 root"列为 MUST；其余 P0 都是"能力缺失"，P0-1 是"承诺与实现不符"。
+> **状态（2026-11-29）**：P0-1 已实施并验收（ADR-027，`b96c1d1`），P0-2 已实施并验收（ADR-028）；P0-3 / P0-4 / P0-5 待做。
+
+**如果只做一件事**（M1 之前的口径；2026-11-29 已完成）：做 P0-1。因为它直接推翻了 `README.md:13` 安全表里"非 root 镜像"的承诺，而规范 §5.4 把"非 root"列为 MUST；其余 P0 都是"能力缺失"，P0-1 是"承诺与实现不符"。
 
 ### 1.2 水位计
 
 | 维度 | 规范要求 | 本项目现状 | 判定 |
 |------|---------|-----------|------|
 | 隔离 | 断网、丢 cap、无宿主挂载、no-new-privileges | 全部到位（`pool.py:75,78-80`） | 达标 |
-| 执行身份 | 非 root MUST | 容器内 uid 0 + `DAC_OVERRIDE`（ADR-005） | **缺失** |
-| 资源限制 | 内存/CPU/pids/磁盘/时长五维 | 内存、pids 有；CPU、磁盘、swap 缺；时长靠内核软超时 | **部分达标** |
+| 执行身份 | 非 root MUST | 容器内 uid 1000（`user: sandbox`）、cap 全丢（ADR-027） | 达标 |
+| 资源限制 | 内存/CPU/pids/磁盘/时长五维 | 内存/CPU/pids/磁盘四项有硬上限（ADR-028）；时长仍是内核软超时 | **部分达标** |
 | 生命周期 | 有状态但生命周期有界、一次性资产 | 池 + 租约 + 空闲回收 + 默认一次性（ADR-014） | 达标 |
 | 回收对账 | MUST 周期回收 + 幽灵对账 | 周期回收与 close 时清扫有；启动只 warning、cleanup 不分实例 | **部分达标** |
 | 多用户 | 身份链 + 宿主目录按 user_id 分桶 + 归属校验 | 身份链与归属校验有；宿主目录按 `session_id`，`data/` 跨用户共享 | **部分达标** |
@@ -43,7 +45,7 @@
 
 ## 2. 对照表
 
-> 60 条逐项判定：**达标 21 / 部分达标 25 / 缺失 11 / 不适用 3**。详述见 §3，达标明细见 §5。
+> 60 条逐项判定：**达标 27 / 部分达标 23 / 缺失 7 / 不适用 3**（2026-11-29 随 M1/M2 落地更新）。详述见 §3，达标明细见 §5。
 
 ### A. 架构原则（规范 §3）
 
@@ -66,13 +68,13 @@
 | 10 | 列表过滤 | 列表按调用者过滤 | `manager.list_sessions(owner)` 过滤 | 达标 |
 | 11 | 文件读取校验 | filename 服务端校验，resolve 后 `is_relative_to` | `get_artifact` 全套：`resolve`+`is_relative_to`+`is_file`（`app.py:567-588`）；`inspect_data_file` 只查宿主副本 | 达标 |
 | 12 | 命令用 exec 数组 | MUST | 上游 `execute_command` 以字符串下发（`docker.py:43-60`），本项目所有拼接路径均 `shlex.quote` | 部分达标 |
-| 13 | 非 root | MUST | 容器内 uid 0（§3.1） | **缺失** |
+| 13 | 非 root | MUST | 容器内 uid 1000（§3.1 已修，ADR-027） | 达标 |
 | 14 | pids_limit | MUST | 256（`pool.py:77`） | 达标 |
-| 15 | 磁盘配额 | MUST | 无（可写层 + `/sandbox` 无上限） | **缺失** |
-| 16 | `memswap_limit==mem_limit` | MUST | 未设，等于允许 2×2g 换页（§3.2） | **缺失** |
+| 15 | 磁盘配额 | MUST | 三个 `/sandbox/*` tmpfs + `fsize` ulimit（§3.2 已修，ADR-028） | 达标 |
+| 16 | `memswap_limit==mem_limit` | MUST | `memswap_limit = mem_limit`（§3.2 已修，ADR-028） | 达标 |
 | 17 | 网络默认禁 | MUST | `network_mode="none"` 默认（`config.py:115`） | 达标 |
-| 18 | read_only rootfs | SHOULD | 未启，被 archive API 阻塞（ADR-014，`docs/adr.md:315-318`） | **缺失**（见 §3.12） |
-| 19 | drop ALL caps + no-new-privileges | SHOULD | `cap_drop: ALL` + `no-new-privileges` 达标，但加回 `DAC_OVERRIDE` | 部分达标 |
+| 18 | read_only rootfs | SHOULD | rootfs 仍非只读；可写路径已全部 tmpfs 化（ADR-028，见 §3.12） | 部分达标（见 §3.12） |
+| 19 | drop ALL caps + no-new-privileges | SHOULD | `cap_drop: ALL` + `no-new-privileges`，`DAC_OVERRIDE` 已随 ADR-027 移除 | 达标 |
 | 20 | seccomp/AppArmor | SHOULD | 依赖 Docker 默认 profile，未显式收紧（§3.13） | **缺失** |
 | 21 | 黑名单不当边界 | MUST NOT | `sandbox/policy.py` 明确定位为 advisory AST，ADR-004 声明"不是安全边界" | 达标 |
 | 22 | 错误脱敏 | 不泄漏宿主路径 | `_redact()` 只抹 `npipe/unix/tcp/ssh` URL；Docker 异常文本可能带宿主路径 | 部分达标 |
@@ -82,7 +84,7 @@
 
 | # | 条款 | 要求 | 本项目现状 | 判定 |
 |---|------|------|-----------|------|
-| 24 | 五维资源在 SessionConfig | 内存/CPU/pids/磁盘/时长 | 有内存/pids/时长；缺 CPU/磁盘（`config.py:115-120`） | 部分达标 |
+| 24 | 五维资源在 SessionConfig | 内存/CPU/pids/磁盘/时长 | 内存/CPU/pids/磁盘有硬上限、时长有 `cell_timeout_s`（ADR-028） | 达标 |
 | 25 | 资源参数单一来源 | 禁两处常量漂移 | `runtime_configs()` 一个函数，池（`pool.py:216`）与旧路径（`runtime.py:228-230,332`）共用 | 达标 |
 | 26 | 全局并发闸 | 覆盖"起容器"动作 | 池大小即闸，`acquire()` 轮询排队，超时抛 `LeaseTimeout`（`pool.py:259-291`） | 达标 |
 | 27 | 闸门语义 | 超限排队，429 + `Retry-After` | 建会话超限有 429（`app.py:437,464`）；**池排队超时**在 SSE 里变成错误文本（`runner.py:637-646`），无 `Retry-After` | 部分达标 |
@@ -90,7 +92,7 @@
 | 29 | 回收指标 | 回收数/对账数可观测 | `reap_stale()` 算完只 return（`pool.py:428-443`），无出口 | 部分达标 |
 | 30 | 复用 vs 一次性显式选型 | 必须显式 | ADR-014 显式选一次性，配置默认关复用 | 达标 |
 | 31 | docker client 单例 | 避免每请求新建 | `LeasePool` 进程内单例持有 client | 达标 |
-| 32 | 单容器放大器封顶 | 单容器资源上限 | 内存/PID 有；CPU/磁盘缺 → 10GB 写入、CPU 打满无闸 | 部分达标 |
+| 32 | 单容器放大器封顶 | 单容器资源上限 | 五维已有四项硬上限，10GB 写入被 tmpfs+`fsize` 拦下（ADR-028） | 达标 |
 | 33 | health 暴露核心指标 | 接 Prometheus | `/api/health` 有 `sessions/pool` 数字，但公开且无 `/metrics` | 部分达标 |
 | 34 | 降级语义显式 | 不假装执行成功 | 失败即 `SandboxUnavailable` + 工具层错误回显；无"假成功"路径 | 达标 |
 
@@ -174,6 +176,15 @@
 - **不做的代价**：安全评审会按 `README.md:13` 认为已实现，属于文档-实现不一致的高危项。
 
 ### 3.2 P0-2 资源五维缺 CPU / swap / 磁盘
+
+> **状态（2026-11-29 已实施并验收）**：`cpu_limit`/`memswap_limit`、`/sandbox/{data,work,out}` 三个
+> tmpfs（`data` 派生自上传配额）、`ulimits`（fsize/nofile）已落地，决策见 ADR-028。
+> 实测：`-m "not pg"` 489 passed / 12 skipped；容器内 data/work/out/tmp = 512/512/256/128MB；
+> `fsize`=(256MB,256MB)、`nofile`=(1024,1024)；写 600MB 单文件报 `EFBIG`(27)、写满 tmpfs 报 `ENOSPC`(28)；
+> OOM 隔离生效（512m 容器里分配 1GB → 本轮 124 超时且另一会话不受影响）。
+> **实现约束（新发现）**：Docker 归档 API（`put_archive`/`get_archive`）只作用于可写层、**看不见 tmpfs
+> 挂载点**，所以文件搬运走 `/sandbox/state/.transfer` 中转（`runtime._copy_to_runtime()` /
+> `_read_container_file()`）；这同时让（b）先 tmpfs 化路线与 read_only 的 exec-stdin 路线解耦。
 
 - **现象**：能限制内存（2g）和 PID（256），没有 CPU 上限、没有 swap 上限、`/sandbox` 没有容量上限。规范 §10 的验收项里"写 10GB 文件"目前会真的把宿主磁盘写满。
 - **证据**：`sandbox/pool.py:75-85` 只有 `network_mode/mem_limit/pids_limit/cap_drop/cap_add/security_opt/tmpfs/init/labels`；`config.py:115-120` 只有 `network_mode/mem_limit/pids_limit`；`/tmp` 是 128m tmpfs，但 `/sandbox/{data,work,out}` 落在容器可写层。规范 §2.2 的五维 SessionConfig、§5.4 的"磁盘配额 MUST"与"`memswap_limit==mem_limit` MUST"。
@@ -301,7 +312,7 @@
 | 阶段 | 条目 | 前置 | 改动面 | 验收 |
 |------|------|------|--------|------|
 | M1 | P0-1 非 root（**已实施并验收**） | 无 | `pool.py:56-87`、`runtime.py` 上传三处、`kernel.py` runner 写入 | ✅ `-m sandbox` 12 passed / 2 skipped + `id -u`=1000 + 四条链路手工通过（2026-11-29） |
-| M2 | P0-2 资源四维 | M1 合并后 | `config.py`、`pool.py`、README §5.2.1 | `-m sandbox` + dd 超限 + OOM 隔离 |
+| M2 | P0-2 资源四维（**已实施并验收**） | M1 合并后 | `config.py`、`pool.py`、`runtime.py`、`tests/*`、README §5.2 | ✅ `-m "not pg"` 489 passed / 12 skipped + inspect 核对 `NanoCpus/MemorySwap/Ulimits/Tmpfs` + EFBIG/ENOSPC/OOM 手工验证（2026-11-29） |
 | M3 | P0-4 / P0-3 / P0-5 | 无（互不依赖，可并行） | `app.py`、`auth.py`、`manager.py`、`config.py` | 单测 + A/B 实例手工验证 |
 | M4 | P1-1 / P1-5 | M3 的配额字段 | `pool.py`、`app.py`、新增 `metrics.py`（可选） | `/api/metrics` 格式断言 |
 | M5 | P1-2 / P1-3 / P1-4 | M3 的实例登记 | `pool.py`、`kernel.py`、`session.py`、`ingest.py`、迁移脚本 | 对账单测 + 目录迁移 dry-run + 超时残留测试 |
@@ -314,9 +325,10 @@
 
 ---
 
-## 5. 已达标项（21 条，即 §2 中判为"达标"的行）
+## 5. 已达标项（27 条，即 §2 中判为"达标"的行）
 
 - **隔离骨架**：`network_mode=none`（`config.py:115`、`pool.py:75`）、`cap_drop: ALL`（`pool.py:78`）、`no-new-privileges`（`pool.py:80`）、`init=True`（`pool.py:85`）、无宿主挂载、`pids_limit=256`（`pool.py:77`）。
+- **执行身份与资源五维**：容器内 `user: sandbox`（uid 1000，ADR-027）、`nano_cpus`/`memswap_limit`/`pids_limit`、`/sandbox/{data,work,out}` 三个 tmpfs（含 `mode=1777`）与 `ulimits` fsize/nofile（ADR-028）。
 - **输入/输出边界**：上传走 `put_archive` 不 bind-mount；产物只从 `/sandbox/out` 回传（ADR-009，`runtime.py:850-922`）；tar 成员过滤（上游 `core/mixins.py:210-265`）；上传文件名 `safe_name` + 扩展名白名单（`app.py:523-526`）；产物读取 `resolve` + `is_relative_to` + `is_file`（`app.py:567-588`）。
 - **浏览器侧**：HTML 产物强制 `application/octet-stream` + `attachment` + `nosniff` + `CSP: sandbox`（`app.py:579-587`）。
 - **归属与可见性**：`ensure_owner` 越权 404（ADR-024）；列表按 owner 过滤；鉴权中间件（auth 开启时）。
@@ -332,7 +344,7 @@
 
 | 文档位置 | 现有说法 | 分析结论 | 建议 |
 |---------|---------|---------|------|
-| `README.md:13` | 安全隔离行写"…**非 root 镜像**…" | 镜像确实是 `USER sandbox`（`Dockerfile:53`），但容器实际以 uid 0 运行 | P0-1 落地后该措辞才成立；在那之前改成"非 root 镜像（当前仍 root 起，见 §6 残余风险）" |
+| `README.md:13` | 安全隔离行写"…**非 root 镜像**…" | 镜像确实是 `USER sandbox`（`Dockerfile:53`），但容器实际以 uid 0 运行 | 已落地（ADR-027）：README 改为"容器内非 root 用户（uid 1000）" |
 | `README.md:399` | 残余风险表："生产可换 rootless Podman 或 k8s + `runAsNonRoot`，并给 llm-sandbox 提 issue" | 过度悲观：上游 `container_config.update(runtime_configs)`（`docker.py:383-384`）允许覆盖 `user`，不需要换运行时 | 改写为"可在 `runtime_configs` 中覆盖 `user`，见 docs/sandbox-gap-analysis.md §3.1" |
 | `docs/adr.md:73-85`（ADR-005） | 保留 `DAC_OVERRIDE`；否决"改 llm-sandbox 源码/子类覆盖 user" | 否决的只是"改源码/子类"两条路，"传配置覆盖 user"没被讨论，且成本一行 | 实施 P0-1 时新增 ADR 记录：移除 DAC_OVERRIDE、权限位依赖、回滚方式；并更新 ADR-005 的"否决"清单 |
 | `docs/adr.md:315-318`（ADR-014） | "除非重写 `copy_to_runtime` 走 exec stdin，否则不能用 read_only" | 结论今天仍成立，但可先做 tmpfs 化（P0-2）拿到近似收益 | 做 P2-1 时更新该 ADR，写清"tmpfs 化 ≠ read_only"的剩余风险 |
@@ -342,14 +354,14 @@
 
 ## 7. 待实测项（需在可用 Docker 环境复验）
 
-> 下表是初稿（Docker 不可达）时列出的待验证假设，每条给出"不成立时的退路"。**2026-11-29 复验**：#1/#2/#7 已转为"已通过"（结果写在行内）；#3–#6、#8 仍未做，它们是 M2/M3 改动的前置验证。
+> 下表是初稿（Docker 不可达）时列出的待验证假设，每条给出"不成立时的退路"。**2026-11-29 复验**：#1/#2/#7 已转为"已通过"（结果写在行内）；#3/#4 已随 M2 转"已通过"；#5/#6/#8 仍未做（分别是复用模式、CPU 限核耗时、多实例心跳）。
 
 | # | 待验证假设 | 怎么验 | 不成立时的退路 |
 |---|-----------|--------|---------------|
 | 1 | ✅ **已通过（2026-11-29）**：`user: sandbox` + 删 `DAC_OVERRIDE` 后，`put_archive` 落在 `/sandbox/data` 的文件 uid1000 可读 | 已跑：宿主 0600 的 CSV 在容器内 pandas 读取正常（`rows 2 sum 300`）；`/sandbox/data` 为 `sandbox:sandbox 755` | 无需退路：`_relax_permissions` 在上传前补读位，可覆盖 umask 更严的 Linux 宿主 |
 | 2 | ✅ **已通过（2026-11-29）**：内核 runner 脚本在 uid1000 下可读 | 已跑：`/sandbox/.interactive/runner.py` 为 `sandbox:sandbox 644`，内核正常启动、多轮执行连续 | 无需退路：`CleanKernelSession._upload_runner_script` 覆写已生效 |
-| 3 | `/sandbox/{data,work,out}` tmpfs 化后，上传/技能同步/产物回传全部正常 | `-m sandbox` 13 个 + 手工上传 | 只把 `work/out` tmpfs 化，`data` 留可写层 + `ulimits` |
-| 4 | tmpfs 计入 cgroup 内存后不会让正常分析 OOM | 上传 512MB + pandas 1GB 内存并存 | 默认 `mem_limit` 抬到 3g，或缩小 tmpfs |
+| 3 | ✅ **已通过（2026-11-29）**：`/sandbox/{data,work,out}` tmpfs 化后，上传/技能同步/产物回传全部正常 | 已跑：`-m "not pg"` 489 passed（含 `test_container_has_cpu_swap_and_tmpfs_limits` 的 tmpfs 容量/ENOSPC 断言）；手工上传→技能→产物回写链路通过 | 无需退路：搬运经 `/sandbox/state/.transfer` 中转（归档 API 看不见 tmpfs） |
+| 4 | ✅ **已通过（2026-11-29）**：tmpfs 计入 cgroup 内存不影响正常分析 | 已跑：默认 3g 下上传 512MB + pandas 分析正常；512m 容器里分配 1GB → 本轮 124 超时，另一会话正常 | 已按退路把默认 `mem_limit` 抬到 3g；再紧可缩 `TMPFS_*_MB` |
 | 5 | `container.restart` 会重建 tmpfs，`_RESET_SCRIPT` 的 `find` 顺序不受影响 | 开 `POOL_REUSE_CONTAINERS=1` 跑一轮复用 | reset 脚本改为"先 mkdir -p 再 find -delete" |
 | 6 | `nano_cpus=2` 对 pandas 大文件分析的耗时影响可接受 | 用 `evals/` 的大文件用例对比限核前后耗时 | 默认 4 核，或按部署机核数配置 |
 | 7 | ✅ **已通过（2026-11-29）**：池预热（`keep_template=True`）与池容器也遵守 `user` 覆盖 | 已跑：本轮测试/探针创建的 pooled 容器（带 `sandbox-agent.pool=1` 与 instance 标签）`Config.User` 全为 `sandbox` | 无需退路：模板与池容器共用同一份 `runtime_configs` |
@@ -362,4 +374,4 @@
 - **版本固定**：判定基于 `llm-sandbox==0.3.46`（`pyproject.toml` 已锁）。升级上游时，`docker.py:383-384` 的 `user` 覆盖行为、`interactive.py:308-317` 的 runner 写入方式、`core/mixins.py:210-265` 的 tar 过滤都可能变——**升级必须重跑 §7 第 1、2、7 项**。
 - **行号会漂移**：证据以"文件 + 函数名/常量名"为准，行号是本次快照；用 `rg 'def runtime_configs' src/` 之类定位后再读。
 - **复跑**：`uv run ruff check .` → `uv run pytest -q -m "not sandbox and not pg"` → `uv run pytest -q -m sandbox`（需镜像 `sandbox-agent-runtime:py313`）。
-- **计数口径**：§2 的 60 条判定 = 达标 21 / 部分达标 25 / 缺失 11 / 不适用 3；"待实测"不是现状判定，只在 §7 列。
+- **计数口径**：§2 的 60 条判定（2026-11-29 更新）= 达标 27 / 部分达标 23 / 缺失 7 / 不适用 3；"待实测"不是现状判定，只在 §7 列。
