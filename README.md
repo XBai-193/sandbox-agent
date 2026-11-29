@@ -457,9 +457,11 @@ sandbox-agent-web --port 8000      # 启动时自动建表（pg_setup_on_start�
 | ----- | ------------------- | ---------------- | ----------------------------------- |
 | `0`   | 成功                  | 同步产物             | stdout / stderr / 产物路径              |
 | `1`   | 代码异常（traceback）     | 无（保留内核状态）        | stderr 尾部 + "读 traceback 再改，不要原样重试" |
-| `124` | 超过 `cell_timeout_s` | 发 SIGINT；探活失败则重建 | 超时提示 + 采样/聚合建议                      |
+| `124` | 超过 `cell_timeout_s` | 中断（`kill -INT`）+ 收割 runner 后代进程；探活 3s 仍无响应才硬复位内核 | 超时提示（区分"已收割残留子进程"与"已强制重启内核"）+ 采样/聚合建议 |
 | `125` | 容器失联 / Docker 异常    | 自动重建 + 重放上传文件    | "变量已丢失，请重新读文件"                      |
 | `126` | 被静态策略拦截             | 不执行              | 命中规则 + 改写建议                         |
+
+超时走三段式（ADR-031）：先给 runner 发 `kill -INT`（并已在上传的 runner 正文里恢复 SIGINT 默认处理，否则后台作业继承 `SIG_IGN` 会吞掉信号），再扫 `/proc` 收割它派生的子进程；只有解释器被 C 层代码长时间占住、3 秒探活仍无响应时，才 `reset_kernel()` 硬复位内核——这也是唯一会丢变量的超时路径，文件与产物不受影响。
 
 回显格式（真实输出）：
 
@@ -547,6 +549,7 @@ e2e 用**脚本模型**（`tests/scripted_model.py`）替代真实 LLM，确定�
 | `Failed to start interactive runtime`                                             | 容器用户写不进 `/sandbox/.interactive`（M1 之后容器内是非 root）                                       | 确认 `runtime_configs` 仍是 `user: sandbox`、镜像里 `/sandbox` 归 uid 1000；见 ADR-027 |
 | `uv sync` 报 `failed to remove ... sandbox-agent.exe`（os error 32）                 | 另一个终端里的 `sandbox-agent` 正在运行，占用入口脚本                                                           | 关闭那个会话后重试；急着跑可加 `uv run --no-sync ...`                                                                                                             |
 | 容器数量莫名变多                                                                          | 服务被强杀，没走优雅关闭                                                                                  | 先 `sandbox-agent-web --cleanup`（预演，只列不删），确认后加 `--yes`；只回收死实例的容器（ADR-029） |
+| 执行报"内核在中断后仍无响应，已强制重启内核" | 代码在 C 层长时间不让出解释器（如灾难性回溯），SIGINT 送不进去 | 变量已丢，让模型改写后重跑（避免指数回溯/超长 C 调用）；文件与产物不受影响（ADR-031） |
 | `pip install` 失败 / 想加库                                                            | 镜像设置了 `PIP_NO_INDEX=1`                                                                        | 改 Dockerfile 重建；不要在运行期装包                                                                                                                           |
 | `402 insufficient balance`                                                        | 模型账户余额不足                                                                                      | 换 key 或换网关                                                                                                                                         |
 | 图表被拒：`series[0].data：单系列最多 500 点`                                                 | spec 超限                                                                                       | 按 `run_python` 回显里的建议先聚合，或改用 matplotlib 出 PNG                                                                                                      |
@@ -712,10 +715,13 @@ uv run sandbox-agent-web --cleanup --yes  # 真正回收死实例残留
 | POST   | `/api/sessions/{id}/messages`         | 提问（SSE 流）       |
 | GET    | `/api/sessions/{id}/artifacts/{name}` | 下载/预览产物         |
 
-可观测性：`/api/metrics` 输出 Prometheus 文本格式（手写，不引第三方库，ADR-030）。池的累计量
+可观测性：`/api/metrics` 输出 Prometheus 文本格式（手写，不引第三方库，ADR-030/ADR-031）。池的累计量
 包括 `sandbox_pool_acquire_total`、`sandbox_pool_acquire_timeout_total`、
 `sandbox_pool_reaped_total`、`sandbox_pool_destroy_failed_total`；销毁失败还会进进程内重试队列
-（看门狗/对账周期重试，`sandbox_pool_destroy_retry_pending` 可观测）。计数是进程内的，重启清零；
+（看门狗/对账周期重试，`sandbox_pool_destroy_retry_pending` 可观测）。幽灵容器对账有
+`sandbox_reconcile_rounds_total`、`sandbox_ghosts_reclaimed_total{kind="dead_instance"|"unlabeled"}`、
+`sandbox_reconcile_failed_total`、`sandbox_reconcile_last_removed`，每轮对账同时写一条
+「启动/周期对账审计：…（累计回收 死实例 N / 无标签 N，失败 N）」日志。计数是进程内的，重启清零；
 `/api/metrics` 与 `/api/health/detail` 同级暴露，**公网部署要由反代限制访问**。
 
 ### 13.2 为什么这样设计

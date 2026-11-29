@@ -239,6 +239,8 @@ class SandboxRuntime:
         self.emits: dict[str, Any] = {}
         self._hard_failures = 0
         self._recoveries = 0
+        # 超时后强制换内核的次数（不重建容器）：变量已丢但文件还在
+        self._kernel_resets = 0
         self._started_at: float | None = None
         # 产物落盘后的即时回调（Web 层用来边算边推图）；CLI 留空即为无操作
         self.on_artifact: Callable[[Artifact], None] | None = None
@@ -761,25 +763,41 @@ class SandboxRuntime:
             except SandboxTimeoutError as exc:
                 duration = int((time.perf_counter() - started) * 1000)
                 self._hard_failures += 1
+                kernel_reset = self._reset_kernel_if_stuck()
                 healthy = self._probe()
+                recovered = False
                 if not healthy:
                     recovered = self._recover()
+                if kernel_reset:
+                    self._kernel_resets += 1
                 self._tracer.event(
-                    "exec_timeout", exec_id=exec_id, purpose=purpose, duration_ms=duration, recovered=recovered
+                    "exec_timeout",
+                    exec_id=exec_id,
+                    purpose=purpose,
+                    duration_ms=duration,
+                    recovered=recovered,
+                    kernel_reset=kernel_reset,
                 )
+                stderr_lines = [
+                    f"执行超时（>{self._settings.cell_timeout_s}s），内核已发送中断并收割了残留子进程。",
+                ]
+                if kernel_reset:
+                    stderr_lines.append(
+                        "内核在中断后仍无响应，已强制重启内核：之前的 Python 变量全部丢失，文件与产物仍在。"
+                    )
+                stderr_lines.append(f"原始异常：{exc}")
+                stderr_lines.append("建议：先对数据采样（如 df.head(1000)）或用 groupby 聚合，避免全量逐行循环。")
                 return ExecResult(
                     exec_id=exec_id,
                     exit_code=EXIT_TIMEOUT,
                     stdout="",
-                    stderr=(
-                        f"执行超时（>{self._settings.cell_timeout_s}s），内核已发送中断。\n"
-                        f"原始异常：{exc}\n"
-                        "建议：先对数据采样（如 df.head(1000)）或用 groupby 聚合，避免全量逐行循环。"
-                    ),
+                    stderr="\n".join(stderr_lines),
                     duration_ms=duration,
                     timed_out=True,
-                    recovered=recovered,
-                    note="超时后内核可能残留未完成状态，必要时用更小的数据集重试。" if healthy else None,
+                    recovered=recovered or kernel_reset,
+                    note=None
+                    if kernel_reset
+                    else ("超时后内核可能残留未完成状态，必要时用更小的数据集重试。" if healthy else None),
                 )
 
             except (SandboxError, ContainerError, DockerException) as exc:
@@ -851,6 +869,37 @@ class SandboxRuntime:
         )
         result.note = f"{result.note}\n{message}" if result.note else message
         return result
+
+    def _reset_kernel_if_stuck(self, *, probe_timeout_s: float = 3.0) -> bool:
+        """超时后确认内核还能不能干活；卡死就换内核，而不是重建整个容器。
+
+        SIGINT 只能打断纯 Python 代码：``subprocess.run(["sleep", 300])``、
+        C 扩展里的死循环都收不到，runner 会一直忙在超时那一轮里，之后所有
+        ``run()`` 继续排队超时。这里用一次最小执行探活；失败就让内核层重置
+        （约 0.2s，变量丢失但文件都在）。重置也失败返回 False，由调用方兜底
+        走 ``_recover()``（重建容器）。
+        """
+        if self._session is None:
+            return False
+        probe = None
+        try:
+            probe = self._session.run("pass", timeout=probe_timeout_s)
+        except Exception as exc:  # noqa: BLE001 - 探活超时/异常都按不可用处理
+            logger.warning("超时后探活内核失败：%s", _redact(str(exc), 120))
+        if probe is not None and probe.exit_code == 0:
+            return False
+        reset = getattr(self._session, "reset_kernel", None)
+        if reset is None:  # pragma: no cover - 非 CleanKernelSession 不该出现
+            return False
+        try:
+            ok = bool(reset())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("重置内核失败：%s", exc)
+            return False
+        if ok:
+            # 新内核的命名空间是空的：emit() 必须重新注入
+            self._emit_bound_to = None
+        return ok
 
     def _probe(self) -> bool:
         """轻量探活：内核是否还能响应。"""
@@ -1000,6 +1049,7 @@ class SandboxRuntime:
         return {
             "executions": self._exec_seq,
             "recoveries": self._recoveries,
+            "kernel_resets": self._kernel_resets,
             "uptime_s": uptime,
             "running": self.attached,
             "skills": len(self._skill_files),

@@ -13,6 +13,8 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import logging
 import shlex
 import time
 
@@ -21,6 +23,8 @@ from llm_sandbox.exceptions import ContainerError
 from llm_sandbox.interactive import _INTERACTIVE_RUNNER_SCRIPT
 
 from ..config import Settings
+
+logger = logging.getLogger(__name__)
 
 DATA_DIR = "/sandbox/data"
 WORK_DIR = "/sandbox/work"
@@ -60,6 +64,70 @@ rm -rf /root/* /root/.[!.]* >/dev/null 2>&1 || true
 mkdir -p {channel}/commands {channel}/results {data} {work} {out} {state} {skills}
 """
 
+# 回收 runner 的整棵后代进程树。容器里没有 pkill/ps（python:slim 不带 procps），
+# 只能扫 /proc 自己算 ppid → 先 SIGTERM 整棵子树、再 SIGKILL 兜底，最后报告
+# runner 本身是否还活着（活着说明它卡在收不到 SIGINT 的 C 层调用里）。
+_REAP_SCRIPT = """\
+pid=$(cat {pid} 2>/dev/null || true)
+[ -n "$pid" ] || exit 0
+kids() {{
+  for p in /proc/[0-9]*; do
+    q=${{p#/proc/}}
+    [ "$q" = "$pid" ] && continue
+    ppid=$(awk '/^PPid:/{{print $2; exit}}' "$p/status" 2>/dev/null)
+    if [ "$ppid" = "$1" ]; then echo "$q"; kids "$q"; fi
+  done
+}}
+list=$(kids "$pid")
+[ -n "$list" ] && kill -TERM $list >/dev/null 2>&1
+sleep 0.3
+list=$(kids "$pid")
+[ -n "$list" ] && kill -KILL $list >/dev/null 2>&1
+sleep 0.2
+list=$(kids "$pid")
+[ -n "$list" ] && kill -KILL $list >/dev/null 2>&1
+if [ -d "/proc/$pid" ]; then echo runner-alive; else echo runner-gone; fi
+"""
+
+# 换掉一个卡死的内核（不重启容器）：先杀 runner，再清通道残留，最后让上游重新拉起。
+# 通道里没消费掉的 command-*.json 必须删：新 runner 启动时会重放它们。
+_RESET_KERNEL_SCRIPT = """\
+pid=$(cat {pid} 2>/dev/null || true)
+[ -n "$pid" ] && kill -9 "$pid" >/dev/null 2>&1
+for p in /proc/[0-9]*; do
+  if tr '\\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q '[.]interactive/runner.py'; then
+    kill -9 "${{p#/proc/}}" >/dev/null 2>&1 || true
+  fi
+done
+rm -f {pid} {ready} {log}
+rm -f {commands}/command-*.json {results}/result-*.json
+exit 0
+"""
+
+
+# 恢复 SIGINT 的默认处理，让上游的 ``_interrupt_runner()`` 真正生效。
+#
+# 上游用 ``nohup ... &`` 从**非交互 shell** 启动 runner，POSIX 规定这种后台作业
+# 继承 SIGINT/SIGQUIT = SIG_IGN（免得后台任务抢终端中断）。实测容器内
+# ``/proc/<pid>/status`` 的 ``SigIgn`` 含 bit0/1/2，于是 ``kill -SIGINT`` 只落进
+# 忽略名单：超时后 cell 照跑（``time.sleep(300)`` 一直占着），只能靠
+# ``reset_kernel()`` 硬重启内核，变量全丢。
+#
+# runner 正文由我们自己写进容器（见 ``_upload_runner_script``），在正文最前面把
+# SIGINT 换回 ``default_int_handler``，超时就退化成 KeyboardInterrupt，cell 被打断
+# 而内核仍在——变量保住了。真正卡在 C 层（收不到信号）的情况仍由
+# ``_reap_process_tree()`` + ``reset_kernel()`` 兜底。
+_RUNNER_PREAMBLE = """\
+import signal as _signal
+
+_signal.signal(_signal.SIGINT, _signal.default_int_handler)
+"""
+
+
+def runner_script_source() -> str:
+    """返回写入容器的 runner 脚本正文：SIGINT 前导 + 上游脚本。"""
+    return _RUNNER_PREAMBLE + _INTERACTIVE_RUNNER_SCRIPT
+
 
 class CleanKernelSession(InteractiveSandboxSession):
     """接入已有容器，并保证拿到的内核不携带上一个租户的任何状态。"""
@@ -72,6 +140,9 @@ class CleanKernelSession(InteractiveSandboxSession):
             self._reset_container()
         super()._bootstrap_runtime()
 
+    #: 超时后强制换内核的次数（运行期计数，用于 stats 与排障）
+    _kernel_hard_resets: int = 0
+
     def _handle_timeout(self) -> None:
         """超时只中断当前 cell。
 
@@ -80,6 +151,76 @@ class CleanKernelSession(InteractiveSandboxSession):
         容器是否还健康由 ``SandboxRuntime._probe()`` 判断。
         """
         self._interrupt_runner()
+
+    def _interrupt_runner(self) -> None:
+        """先 SIGINT 再收割进程树。
+
+        不能复用上游实现：它拼的是 ``kill -SIGINT $(cat runner.pid)``，而镜像里的
+        ``/bin/sh`` 是 dash，内建 kill 只认 ``-INT`` 这类短名，``-SIGINT`` 直接报
+        ``kill: Illegal option -S`` 并返回 2（上游把 stderr 丢进 /dev/null，所以
+        静默失效）。实测超时后 cell 继续跑、内核随后只能硬重启。
+
+        ``subprocess.run(["sleep", 300])``、``multiprocessing`` 子进程、C 扩展里的
+        死循环也都收不到中断，会活过超时继续占着 pids 与 CPU，所以最后再收割一遍
+        进程树。
+        """
+        self._send_sigint()
+        self._reap_process_tree()
+
+    def _send_sigint(self) -> None:
+        """向 runner 发 SIGINT：dash 内建 kill 只接受 ``-INT`` 这种写法。"""
+        script = (
+            f"if [ -f {shlex.quote(self._pid_file)} ]; then "
+            f"kill -INT $(cat {shlex.quote(self._pid_file)}) >/dev/null 2>&1 || true; "
+            "fi"
+        )
+        with contextlib.suppress(Exception):
+            self.execute_command(f"/bin/sh -c {shlex.quote(script)}")
+
+    def _reap_process_tree(self) -> str:
+        """收割 runner 的后代进程；返回 ``runner-alive`` / ``runner-gone`` / ``""``。"""
+        script = _REAP_SCRIPT.format(pid=self._pid_file)
+        try:
+            result = self.execute_command(f"/bin/sh -c {shlex.quote(script)}")
+        except Exception as exc:  # noqa: BLE001 - 收割失败不该盖住超时异常
+            logger.warning("收割 runner 进程树失败：%s", exc)
+            return ""
+        return (result.stdout or "").strip()
+
+    def reset_kernel(self) -> bool:
+        """把卡死的内核换掉，保留容器与全部文件。
+
+        只用于"超时后内核不再响应"：SIGINT 打断不了 C 层调用，runner 会一直
+        忙在那一轮里，下一轮执行必然继续超时。重启内核约 0.2s，比重建容器
+        （2s+）便宜得多，也是唯一能同时保住上传文件与产物目录的做法。
+
+        代价是变量丢失——调用方（``SandboxRuntime``）必须把这件事写进提示。
+        """
+        script = _RESET_KERNEL_SCRIPT.format(
+            pid=self._pid_file,
+            ready=self._ready_file,
+            log=self._log_file,
+            commands=self._commands_dir,
+            results=self._results_dir,
+        )
+        try:
+            result = self.execute_command(f"/bin/sh -c {shlex.quote(script)}")
+        except Exception as exc:  # noqa: BLE001 - 失败交给调用方走重建容器
+            logger.warning("重置内核失败：%s", exc)
+            return False
+        if result.exit_code:
+            detail = (result.stderr or result.stdout or "").strip()[:300]
+            logger.warning("重置内核失败：%s", detail)
+            return False
+        self._runner_ready = False
+        try:
+            self._start_runner_process()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("重启内核失败：%s", exc)
+            return False
+        self._kernel_hard_resets += 1
+        logger.info("内核超时卡死，已强制重启（第 %d 次）", self._kernel_hard_resets)
+        return True
 
     def _upload_runner_script(self) -> None:
         """以**容器用户**的身份写 runner 脚本，而不是走 ``put_archive``。
@@ -91,10 +232,10 @@ class CleanKernelSession(InteractiveSandboxSession):
         ``Failed to start interactive runtime`` 告终。
 
         这里改由容器用户自己执行 python 写文件：属主与权限天然一致，且不依赖任何
-        上游的私有 helper。脚本正文来自上游常量，属于可信内容；用 base64 传递是为了
-        避免引号/换行在 shell 里被二次解释。
+        上游的私有 helper。脚本正文=上游常量 + 恢复 SIGINT 的前导（``_RUNNER_PREAMBLE``，
+        原因见该常量注释）；用 base64 传递是为了避免引号/换行在 shell 里被二次解释。
         """
-        encoded = base64.b64encode(_INTERACTIVE_RUNNER_SCRIPT.encode("utf-8")).decode("ascii")
+        encoded = base64.b64encode(runner_script_source().encode("utf-8")).decode("ascii")
         writer = (
             "import base64,os,sys\n"
             "path = sys.argv[1]\n"

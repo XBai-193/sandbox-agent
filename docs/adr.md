@@ -1202,3 +1202,80 @@ test_health_is_minimal`/`test_health_detail_reports_runtime`；`tests/test_serve
 （未登录 401、登录后 200）；`tests/test_pool_unit.py::test_metrics_counters_track_lease_lifecycle`
 （acquire/超时/归还/看门狗回收四类计数）与 `test_destroy_failure_enters_retry_queue`
 （销毁与兜底删除都失败 → 计数 1、错误摘要入指标、重试成功后出队）。
+
+---
+
+## ADR-031 超时三段式与对账审计：让 SIGINT 真正生效、进程树必收、对账可观测
+
+**背景**：
+
+- 规范 §4.3 要求"执行有 wall-clock 超时并收割进程树"。现状是 `_handle_timeout()` 只调
+  `_interrupt_runner()`，而这条链路有两个叠加的失效点，都是 2026-11-29 实测确认的：
+  1. **SIGINT 被忽略**：`llm_sandbox` 用 `nohup python runner.py &` 从非交互 shell 启动 runner，
+     POSIX 规定异步命令的子进程把 SIGINT/SIGQUIT 置为 `SIG_IGN`（容器内 `/proc/<pid>/status`
+     的 `SigIgn` 命中 bit0/1/2），所以 `kill -SIGINT` 送进去也被忽略。
+  2. **信号名写错且错误被吞**：上游发 `kill -SIGINT`，但镜像 `/bin/sh` 是 dash，内建 kill 只认
+     `-INT`/`-TERM` 这类短名，实测报 `kill: Illegal option -S`；上游把 stderr 丢进 `/dev/null`
+     并用 `suppress` 包住，于是"中断"永远静默失败——超时后用户 cell 仍在跑。
+- 后果（改造前实测）：`sleep(300)` 超时后 `command-*.json` 仍在、`results/` 为空、runner 卡在
+  `State: S`；宿主只能靠"探活失败 → 重建"收场，等于每个超时都可能退化为一次容器重建（丢变量）。
+- 另一条线索：M3 的幽灵对账已闭环，但只有日志没有计数，`kill -9` 之后"回收了几个"无法量化，
+  不满足规范 §9 的指标要求。
+- 镜像里没有 `/bin/kill`、`pkill`、`ps`，信号只能通过 `/bin/sh -c` 的内建 kill 发；/proc 是
+  唯一可用的进程信息来源。
+
+**决策**：
+
+1. **runner 正文加前导恢复 SIGINT**。runner 脚本正文由本项目写入容器（ADR-027 已改为容器用户
+   自己写的通道），因此在 `_upload_runner_script` 里把上游常量换成
+   `runner_script_source() = _RUNNER_PREAMBLE + _INTERACTIVE_RUNNER_SCRIPT`，前导只有两句：
+   `import signal as _signal`、`_signal.signal(_signal.SIGINT, _signal.default_int_handler)`。
+   这样上游的 SIGINT 会变成 `KeyboardInterrupt`，IPython 内核按正常中断处理、变量保留。
+2. **超时不依赖上游的中断实现**。`CleanKernelSession` 覆写 `_interrupt_runner()`：先
+   `_send_sigint()`（`/bin/sh -c 'kill -INT $(cat runner.pid)'`，dash 兼容），再
+   `_reap_process_tree()`（扫 `/proc/*/stat` 的 PPid 递归找 runner 后代，TERM → 等 0.3s → KILL）。
+3. **硬复位只留给"解释器被占住"这一种情况**。超时分支在中断后 `run("pass", timeout=3)` 探活：
+   能跑就照常返回超时（变量保留）；跑不动才 `reset_kernel()`（kill -9 runner + 清命令/结果通道
+   + 重新拉起 runner），`kernel_resets` 计入 `stats`，stderr 明确写"已强制重启内核：之前的
+   Python 变量全部丢失，文件与产物仍在"。容器本身不 restart（2s+ 且 tmpfs 会被清）。
+4. **对账结果变成指标 + 审计**：新增 `server/instances.py::ReconcileState`（线程安全累加
+   `rounds_total`/`ghosts_reclaimed_dead`/`ghosts_reclaimed_unlabeled`/`failed_total`/
+   `last_removed`），`main()` 的启动对账与周期对账都先 `record(report)` 再写一条
+   「启动/周期对账审计：…（累计回收 死实例 N / 无标签 N，失败 N）」日志；`/api/metrics` 新增
+   `sandbox_reconcile_rounds_total`、`sandbox_ghosts_reclaimed_total{kind}`、
+   `sandbox_reconcile_failed_total`、`sandbox_reconcile_last_removed`，`/api/health/detail`
+   带 `reconcile` 快照。
+
+**代价**：
+
+- **依赖上游 runner 正文形态**：前导拼接假设 `_INTERACTIVE_RUNNER_SCRIPT` 是可独立执行的完整
+  脚本（当前成立），升级 `llm-sandbox` 必须重跑 `-m sandbox` 的超时用例。
+- **硬复位仍会丢变量**：C 层长计算（或灾难性回溯）不让出解释器时 SIGINT 送不进去，只能复位；
+  这是"宁可丢变量也不让死代码继续跑"的取舍，回显里已写明。
+- **对账计数是进程内累计**，重启清零；跨进程历史要靠日志聚合。
+- 进程树收割扫 `/proc` 依赖 Linux 容器环境（本项目容器固定 Linux，Windows 只在宿主侧跑，不受影响）。
+
+**否决**：
+
+- 改 `llm_sandbox` 源码（发 `kill -INT`）：与 ADR-005/ADR-027 一致的取向——不 fork 上游，只在
+  自己的子类里覆写；上游若改好，删掉覆写即可。
+- 超时立刻 `container.restart()`：ADR-014 已记录 restart 会清空 tmpfs 且耗时 2s+，把"一次慢
+  查询"放大成"整个租约不可用"，比丢变量的硬复位代价更高。
+- 用 `pkill`/`ps` 收集进程树：镜像里都没有；`/proc` 遍历是唯一零依赖做法。
+- 用 SIGKILL 取代"TERM → KILL"两段：子进程可能正在 flush 产物文件，直接 KILL 会让
+  `/sandbox/out` 留下半截文件；两段式的 0.3s 窗口成本可接受。
+
+**验证**：
+
+- `tests/test_kernel_reset.py`（16 passed）：`runner_script_source()` 前导在场且以原子脚本结尾；
+  `_send_sigint` 用 `/bin/sh -c` + `kill -INT`（不含 `-SIGINT`）；`_interrupt_runner` 的
+  `["sigint", "reap"]` 顺序；`reset_kernel()` 只重启 runner、失败上报。
+- `tests/test_pool_integration.py`：`test_timeout_reaps_child_processes`（`os.posix_spawn` 出
+  `sleep 300` 后宿主 `sleep(300)` → 超时退出码 124、容器内无残留、`kernel_resets == 0`、
+  下一轮 `x + 1` 仍得 42）、`test_timeout_resets_unresponsive_kernel`（`os._exit(7)` 杀掉
+  runner → `kernel_resets == 1`、stderr 含"重启内核"、下一轮正常）。
+- 真机探针（2026-11-29）：SIGINT 前导生效后 `SigCgt` bit1 置位；`kill -INT` 可让 `sleep`/
+  pbkdf2/hashlib 都正常抛 `KeyboardInterrupt`；`os._exit` 场景走硬复位且后续可执行。
+- 对账：`tests/test_instances.py::test_reconcile_state_*`（累加与并发）、
+  `tests/test_server_metrics.py::test_metrics_include_reconcile_counters`；真机停掉测试实例
+  8011 后，其残留池容器在后续对账中回收，审计日志的累计计数与回收数一致。

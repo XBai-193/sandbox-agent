@@ -10,7 +10,7 @@ from llm_sandbox import InteractiveSandboxSession
 from llm_sandbox.exceptions import ContainerError
 from llm_sandbox.interactive import _INTERACTIVE_RUNNER_SCRIPT
 
-from sandbox_agent.sandbox.kernel import CleanKernelSession
+from sandbox_agent.sandbox.kernel import CleanKernelSession, runner_script_source
 
 
 def _bare_session(reset: bool = True) -> CleanKernelSession:
@@ -137,6 +137,11 @@ def _runner_session() -> CleanKernelSession:
     session = _bare_session()
     session._python_exec_path = "/usr/local/bin/python"
     session._runner_script_path = "/sandbox/.interactive/runner.py"
+    session._pid_file = "/sandbox/.interactive/runner.pid"
+    session._ready_file = "/sandbox/.interactive/ready"
+    session._log_file = "/sandbox/.interactive/runner.log"
+    session._commands_dir = "/sandbox/.interactive/commands"
+    session._results_dir = "/sandbox/.interactive/results"
     return session
 
 
@@ -162,13 +167,27 @@ def test_runner_script_is_written_by_container_user(monkeypatch: pytest.MonkeyPa
     session._upload_runner_script()
 
     assert len(commands) == 1
-    encoded = base64.b64encode(_INTERACTIVE_RUNNER_SCRIPT.encode("utf-8")).decode("ascii")
+    encoded = base64.b64encode(runner_script_source().encode("utf-8")).decode("ascii")
     # execute_command 不做 shell 解析，`&&` 必须显式交给 sh
     assert commands[0].startswith("/bin/sh -c ")
     assert "&&" in commands[0]
     assert encoded in commands[0]
     assert "mkdir -p /sandbox/.interactive" in commands[0]
     assert "/sandbox/.interactive/runner.py" in commands[0]
+
+
+def test_runner_script_restores_sigint_handler() -> None:
+    """正文前导要把 SIGINT 恢复成默认处理。
+
+    非交互 shell 的后台作业继承 SIGINT=SIG_IGN，上游的 ``kill -SIGINT`` 因此
+    永远打不断正在执行的 cell（超时只能硬重启内核、丢变量）。
+    """
+    source = runner_script_source()
+
+    assert source.startswith("import signal as _signal")
+    assert "_signal.signal(_signal.SIGINT, _signal.default_int_handler)" in source
+    assert "_INTERACTIVE_RUNNER_SCRIPT" in globals()
+    assert source.endswith(_INTERACTIVE_RUNNER_SCRIPT)
 
 
 def test_runner_script_write_failure_raises(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -182,3 +201,99 @@ def test_runner_script_write_failure_raises(monkeypatch: pytest.MonkeyPatch) -> 
     with pytest.raises(ContainerError) as excinfo:
         session._upload_runner_script()
     assert "permission denied" in str(excinfo.value)
+
+
+def test_interrupt_also_reaps_process_tree(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SIGINT 只到 runner；子进程要靠自己的收割逻辑，否则活过超时继续跑。"""
+    session = _runner_session()
+    calls: list[str] = []
+    monkeypatch.setattr(session, "_send_sigint", lambda: calls.append("sigint"))
+    monkeypatch.setattr(session, "_reap_process_tree", lambda: calls.append("reap"))
+
+    session._interrupt_runner()
+
+    assert calls == ["sigint", "reap"]
+
+
+def test_send_sigint_uses_dash_compatible_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """上游的 ``kill -SIGINT`` 在 dash 里是非法选项，必须换成 ``kill -INT``。
+
+    实测镜像内 ``/bin/sh -c 'kill -SIGINT 1'`` 报 ``kill: Illegal option -S``
+    并返回 2，上游又把 stderr 丢进 /dev/null —— 于是超时中断静默失效，
+    cell 会一直跑下去。
+    """
+    session = _runner_session()
+    commands: list[str] = []
+
+    def fake_execute(command: str) -> SimpleNamespace:
+        commands.append(command)
+        return SimpleNamespace(exit_code=0, stdout="", stderr="")
+
+    monkeypatch.setattr(session, "execute_command", fake_execute)
+
+    session._send_sigint()
+
+    assert len(commands) == 1
+    assert commands[0].startswith("/bin/sh -c ")
+    assert "kill -INT " in commands[0]
+    assert "kill -SIGINT" not in commands[0]
+    assert "/sandbox/.interactive/runner.pid" in commands[0]
+
+
+def test_reap_script_scans_proc_and_kills_tree(monkeypatch: pytest.MonkeyPatch) -> None:
+    """容器里没有 pkill/ps（python:slim 不带 procps），只能扫 /proc 自己算父子关系。"""
+    session = _runner_session()
+    commands: list[str] = []
+
+    def fake_execute(command: str) -> SimpleNamespace:
+        commands.append(command)
+        return SimpleNamespace(exit_code=0, stdout="runner-gone\n", stderr="")
+
+    monkeypatch.setattr(session, "execute_command", fake_execute)
+
+    assert session._reap_process_tree() == "runner-gone"
+    script = commands[0]
+    assert script.startswith("/bin/sh -c ")
+    assert "/proc/[0-9]*" in script
+    assert "PPid" in script
+    assert "kill -TERM" in script and "kill -KILL" in script
+    assert "runner.pid" in script
+
+
+def test_reset_kernel_replaces_runner_without_restarting_container(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _runner_session()
+    commands: list[str] = []
+    calls: list[str] = []
+
+    def fake_execute(command: str) -> SimpleNamespace:
+        commands.append(command)
+        return SimpleNamespace(exit_code=0, stdout="", stderr="")
+
+    monkeypatch.setattr(session, "execute_command", fake_execute)
+    monkeypatch.setattr(session, "_start_runner_process", lambda: calls.append("start"))
+
+    assert session.reset_kernel() is True
+    assert calls == ["start"]
+    assert session._kernel_hard_resets == 1
+    script = commands[0]
+    assert "kill -9" in script
+    # 通道里没消费掉的命令会被新 runner 重放，必须一起清掉
+    assert "command-*.json" in script and "result-*.json" in script
+    assert "[.]interactive/runner.py" in script
+
+
+def test_reset_kernel_failure_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _runner_session()
+    monkeypatch.setattr(
+        session,
+        "execute_command",
+        lambda command: SimpleNamespace(exit_code=1, stdout="", stderr="permission denied"),
+    )
+    started: list[str] = []
+    monkeypatch.setattr(session, "_start_runner_process", lambda: started.append("start"))
+
+    assert session.reset_kernel() is False
+    assert started == []
+    assert session._kernel_hard_resets == 0

@@ -41,6 +41,9 @@ def test_health_detail_reports_runtime(client: TestClient) -> None:
     assert payload["max_sessions_per_user"] >= 1
     assert payload["running_turns"] == 0
     assert "pool" in payload
+    # 幽灵容器对账的累计结果（ADR-031）
+    assert payload["reconcile"]["rounds_total"] == 0
+    assert payload["reconcile"]["ghosts_reclaimed_dead"] == 0
 
 
 def test_unknown_session_returns_404(client: TestClient) -> None:

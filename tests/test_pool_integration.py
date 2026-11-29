@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 
 import pytest
 
 from sandbox_agent.config import Settings
 from sandbox_agent.sandbox.pool import LeasePool, LeaseTimeout
+from sandbox_agent.sandbox.runtime import EXIT_TIMEOUT
 from sandbox_agent.session import Session
 
 pytestmark = pytest.mark.sandbox
@@ -211,6 +213,98 @@ def test_container_has_cpu_swap_and_tmpfs_limits(
         assert 120 <= total_mb <= 128, f"/sandbox/work 容量异常：{total_mb}MB"
         assert "ERRNO 28" in probe.stdout, "写超 tmpfs 必须报 ENOSPC(28)"
         assert "WROTE" not in probe.stdout
+    finally:
+        session.close()
+        pool.close()
+
+
+def _count_procs(session: Session, marker: str) -> int:
+    """数容器里命令行匹配 marker 的进程（python:slim 没有 ps/pgrep，只能扫 /proc）。
+
+    marker 用 grep 的 BRE 语法交过去；调用方要用 ``[s]leep 300`` 这种带括号的
+    写法，否则尾部会匹配到探针 shell 自己的命令行（它是文本，不是进程）。
+    """
+    script = (
+        "n=0; for p in /proc/[0-9]*; do "
+        f"tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null | grep -q {shlex.quote(marker)} && n=$((n+1)); "
+        "done; echo $n"
+    )
+    # 直接问容器：这里没有公开 API 能列容器内进程。
+    result = session.runtime._session.execute_command(
+        "/bin/sh -c " + shlex.quote(script)
+    )
+    return int((result.stdout or "0").strip() or 0)
+
+
+def test_timeout_reaps_child_processes(settings: Settings, docker_ready: None) -> None:
+    """超时只 SIGINT runner 的话，``subprocess`` 子进程会活过超时继续跑。"""
+    tuned = settings.model_copy(
+        update={
+            "pool_size": 1,
+            "pool_prewarm": 0,
+            "pool_acquire_timeout_s": 30,
+            "cell_timeout_s": 3,
+            "pool_reuse_containers": True,
+        }
+    )
+    pool = LeasePool(tuned)
+    pool.start()
+    session = Session.create(tuned, pool=pool)
+    try:
+        session.ensure_runtime()
+        seeded = session.runtime.execute("x = 41")
+        assert seeded.exit_code == 0, seeded.stderr
+        slow = session.runtime.execute(
+            # 常用进程模块被静态审查拦着，这里用没被黑名单覆盖的 posix_spawn：
+            # 正好说明"黑名单不是安全边界"，残留进程只能靠容器层收割。
+            "import os, time\n"
+            "os.posix_spawn('/bin/sleep', ['sleep', '300'], {})\n"
+            "time.sleep(300)\n"
+            "print('done')\n"
+        )
+        assert slow.exit_code == EXIT_TIMEOUT, slow.stderr
+        assert "收割" in slow.stderr
+
+        assert _count_procs(session, "[s]leep 300") == 0, "超时后残留子进程必须被收割"
+        # SIGINT 真的生效时内核不用换：变量还在，残留子进程被收割
+        assert session.runtime.stats["kernel_resets"] == 0
+        follow = session.runtime.execute("print(x + 1)")
+        assert follow.exit_code == 0, follow.stderr
+        assert follow.stdout.strip() == "42"
+    finally:
+        session.close()
+        pool.close()
+
+
+def test_timeout_resets_unresponsive_kernel(settings: Settings, docker_ready: None) -> None:
+    """runner 自己没了（崩溃/被卡死的 C 层拖住）时，SIGINT 无从执行，只能换内核。
+
+    纯 Python 与 CPython 自带 C 扩展（``re``、``hashlib``）在执行中都会检查信号，
+    SIGINT 能收场；这里用 ``os._exit(7)`` 模拟 runner 直接退出、结果文件永远写不出来
+    的那一类情况——必须换内核（保留容器与文件），而不是重建容器丢数据。
+    """
+    tuned = settings.model_copy(
+        update={
+            "pool_size": 1,
+            "pool_prewarm": 0,
+            "pool_acquire_timeout_s": 30,
+            "cell_timeout_s": 3,
+            "pool_reuse_containers": True,
+        }
+    )
+    pool = LeasePool(tuned)
+    pool.start()
+    session = Session.create(tuned, pool=pool)
+    try:
+        session.ensure_runtime()
+        stuck = session.runtime.execute("import os\nos._exit(7)\nprint('done')")
+        assert stuck.exit_code == EXIT_TIMEOUT, stuck.stderr
+        assert "重启内核" in stuck.stderr, stuck.stderr
+        assert session.runtime.stats["kernel_resets"] == 1
+
+        follow = session.runtime.execute("print(2 + 3)")
+        assert follow.exit_code == 0, follow.stderr
+        assert follow.stdout.strip() == "5"
     finally:
         session.close()
         pool.close()

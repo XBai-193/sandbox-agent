@@ -24,7 +24,7 @@
 | P0-4 | `/api/health` 未鉴权却暴露模型/密钥/负载 | `server/auth.py:44-52` 把它列进 `PUBLIC_PATHS`；`server/app.py:364-374` 回 `model/base_url/has_key/sessions/pool` | 公开面只留 `{status}`，详情挪到需登录的 `/api/health/detail`（§3.4） |
 | P0-5 | `--cleanup` 无差别强删**全机**沙箱容器 | `server/app.py:757-771` 只按 `label=sandbox-agent=runtime` 全量 `remove(force=True)`；`pool.py:73` 明明打了 instance 标签却没用 | 活跃实例心跳 + 只删死实例容器 + 默认 dry-run（§3.5） |
 
-> **状态（2026-11-29）**：P0-1 已实施并验收（ADR-027，`b96c1d1`），P0-2 已实施并验收（ADR-028，`f5d6d3f`），P0-3 / P0-4 / P0-5 已实施并验收（ADR-029，`0384b4a`）；P1-1 / P1-5 已实施（ADR-030，见 §3.6 / §3.10）。
+> **状态（2026-11-29）**：P0-1 已实施并验收（ADR-027，`b96c1d1`），P0-2 已实施并验收（ADR-028，`f5d6d3f`），P0-3 / P0-4 / P0-5 已实施并验收（ADR-029，`0384b4a`）；P1-1 / P1-5 已实施（ADR-030，见 §3.6 / §3.10）；P1-2 / P1-3 已实施并验收（ADR-031，见 §3.7 / §3.8）。
 
 **如果只做一件事**（M1 之前的口径；2026-11-29 已完成）：做 P0-1。因为它直接推翻了 `README.md:13` 安全表里"非 root 镜像"的承诺，而规范 §5.4 把"非 root"列为 MUST；其余 P0 都是"能力缺失"，P0-1 是"承诺与实现不符"。
 
@@ -34,18 +34,18 @@
 |------|---------|-----------|------|
 | 隔离 | 断网、丢 cap、无宿主挂载、no-new-privileges | 全部到位（`pool.py:75,78-80`） | 达标 |
 | 执行身份 | 非 root MUST | 容器内 uid 1000（`user: sandbox`）、cap 全丢（ADR-027） | 达标 |
-| 资源限制 | 内存/CPU/pids/磁盘/时长五维 | 内存/CPU/pids/磁盘四项有硬上限（ADR-028）；时长仍是内核软超时 | **部分达标** |
+| 资源限制 | 内存/CPU/pids/磁盘/时长五维 | 内存/CPU/pids/磁盘四项有硬上限（ADR-028）；时长 = 软超时 + 进程树收割 + 内核硬复位（ADR-031） | 达标 |
 | 生命周期 | 有状态但生命周期有界、一次性资产 | 池 + 租约 + 空闲回收 + 默认一次性（ADR-014） | 达标 |
-| 回收对账 | MUST 周期回收 + 幽灵对账 | 实例心跳 + 启动/5 分钟对账 + `--cleanup` 按实例过滤（ADR-029） | 达标 |
+| 回收对账 | MUST 周期回收 + 幽灵对账 | 实例心跳 + 启动/5 分钟对账 + 对账审计与累计指标 + `--cleanup` 按实例过滤（ADR-029/ADR-031） | 达标 |
 | 多用户 | 身份链 + 宿主目录按 user_id 分桶 + 归属校验 | 身份链与归属校验有；宿主目录按 `session_id`，`data/` 跨用户共享 | **部分达标** |
 | 容量 | 全局闸 + 每用户配额 + 指标 | 池大小即全局闸；每账号会话/轮次配额（ADR-029）；`/api/metrics` 输出队列/回收/失败计数（ADR-030） | 达标 |
-| 可观测 | 结构化日志 + 审计事件 + 指标 | 结构化日志与指标已补（ADR-030）；审计事件仍是零散日志、未成体系 | **部分达标** |
+| 可观测 | 结构化日志 + 审计事件 + 指标 | 结构化日志与指标已补（ADR-030）；对账有累计指标与审计日志（ADR-031）；执行/文件读取的审计事件仍未成体系 | **部分达标** |
 
 ---
 
 ## 2. 对照表
 
-> 60 条逐项判定：**达标 31 / 部分达标 20 / 缺失 6 / 不适用 3**（2026-11-29 随 M1–M4 落地更新）。详述见 §3，达标明细见 §5。
+> 60 条逐项判定：**达标 33 / 部分达标 19 / 缺失 5 / 不适用 3**（2026-11-29 随 M1–M5 落地更新）。详述见 §3，达标明细见 §5。
 
 ### A. 架构原则（规范 §3）
 
@@ -112,8 +112,8 @@
 | 39 | 创建幂等、失败清半成品 | MUST | attach 失败即 `_detach(discard=True)`；租约失效即丢弃重建（ADR-025） | 达标 |
 | 40 | 上传 tar 流 + 拒 symlink | MUST | 宿主 `tar.add` 打包、容器侧 `put_archive`；无 symlink 进入通道（上游 `docker.py:62-72`） | 达标 |
 | 41 | 代码以临时文件 0600 入容器 | MUST | 不落文件：代码写进内核 channel 的 JSON 命令文件（`interactive.py:262-276`），隔离等价但无 0600 语义 | 部分达标 |
-| 42 | wall-clock 超时 | MUST | `_session.run(timeout=cell_timeout_s)` 软超时（`runtime.py:628-700`），超时靠 SIGINT 中断 | 部分达标 |
-| 43 | 收割进程树 | MUST | `_handle_timeout()` 只 `_interrupt_runner()`（`kernel.py:73-80`）；上游只 SIGINT runner 的 pid，不杀子进程（`interactive.py:369-376`） | **缺失** |
+| 42 | wall-clock 超时 | MUST | `_session.run(timeout=cell_timeout_s)` 软超时 + 中断后探活 3s 仍无响应则硬复位内核（`runtime.py` 超时分支、`kernel.py::reset_kernel`），`kernel_resets` 入 stats（ADR-031） | 达标 |
+| 43 | 收割进程树 | MUST | 覆写 `_interrupt_runner()`：先 dash 兼容的 `kill -INT`（上游 `-SIGINT` 在 dash 下静默失败），再 `/proc` 扫 runner 后代 TERM→KILL（`kernel.py::_send_sigint/_reap_process_tree`）（ADR-031） | 达标 |
 | 44 | finally 双端清理 | MUST | attach 失败有清理；超时后靠容器 restart 复位（`kernel.py:82-108`） | 部分达标 |
 | 45 | 产物回收校验 | 五条校验 + 原子落盘 | 上游 tar 成员过滤 + 本项目只扫 `/sandbox/out` + `(size,mtime)` 指纹 + 5MB 上限（`runtime.py:850-922`）；但 `copy_from_runtime` 直接写最终路径（`runtime.py:887`），非 temp+`os.replace`，并发读可能拿到半截文件 | 部分达标 |
 | 46 | baseline-diff | SHOULD | 用 `_seen_artifacts` 指纹近似"只收新增"，但基线在进程内，重启后第一次会全量拉 | 部分达标 |
@@ -258,6 +258,14 @@
 
 ### 3.7 P1-2 幽灵对账不闭环
 
+> **状态（2026-11-29 已实施并验收）**：M3 的心跳 + 启动/5 分钟对账已闭环；本轮补上"可观测"：
+> 每轮对账累加到 `ReconcileState`，经 `/api/metrics` 暴露
+> `sandbox_reconcile_rounds_total`、`sandbox_ghosts_reclaimed_total{kind="dead_instance"|"unlabeled"}`、
+> `sandbox_reconcile_failed_total`、`sandbox_reconcile_last_removed`，并写
+> 「启动/周期对账审计：…（累计回收 死实例 N / 无标签 N，失败 N）」审计日志。
+> 真机验证：停掉测试实例 8011 后，其残留池容器在后续对账中被回收，累计计数与日志一致。
+> 决策见 ADR-031；用例 `test_reconcile_state_accumulates_rounds`、`test_metrics_include_reconcile_counters`。
+
 - **证据**：`pool.py:180` 的 `_sweep_orphans()` 只在 `close()` 调；`app.py:829-831` 启动只 warning；`pool.py:73` 的 instance 标签存在却没被 app 层使用。
 - **条款**：§4.7 双向对账（容器清单 ↔ 会话字典）。
 - **改法**：与 P0-5 共用实例登记；`LeasePool.reconcile()` 在启动时和每 1h 跑一次：列容器 → 按 instance 分组 → 活实例保留 / 死实例回收 / 无标签且超龄回收；结果写审计日志 + 指标（`ghosts_reclaimed_total`）。
@@ -266,11 +274,19 @@
 
 ### 3.8 P1-3 超时只 SIGINT runner，不收割进程树、无硬杀
 
-- **证据**：`kernel.py:73-80` 的 `_handle_timeout()` 只调 `_interrupt_runner()`；上游只对 `runner.pid` 里的进程发 SIGINT（`interactive.py:369-376`），用户代码里 `mp.Process`/`subprocess.Popen`/C 扩展死循环都收不到；`runtime.py:690-700` 拿到 `SandboxTimeoutError` 后只在 `_probe()`（`runtime.py:784`）不健康时才 `_recover()`（`runtime.py:792`），健康就继续用——残留进程会活着跑。
+> **状态（2026-11-29 已实施并验收）**：根因有两个，都已实测确认：① runner 由非交互 shell 的
+> `nohup ... &` 启动，POSIX 让后台作业继承 SIGINT/SIGQUIT=`SIG_IGN`（`/proc/<pid>/status` 里
+> `SigIgn` 命中 bit0/1/2）；② 上游 `_interrupt_runner()` 发的是 `kill -SIGINT`，而镜像 `/bin/sh`
+> 是 dash，内建 kill 只认短名（`kill -SIGINT` → `kill: Illegal option -S`），上游又把 stderr 丢掉，
+> 所以**超时中断从来都是静默空转**。修复即"超时三段式"：恢复 SIGINT 默认处理 + dash 兼容的
+> `kill -INT` + `/proc` 扫进程树 TERM→KILL + 探活失败才 `reset_kernel()` 硬复位内核（不 restart
+> 容器，变量仅在硬复位的极端场景丢失）。决策见 ADR-031。
+
+- **证据**：`kernel.py:73-80` 的 `_handle_timeout()` 只调 `_interrupt_runner()`；上游只对 `runner.pid` 里的进程发 SIGINT（`interactive.py:369-376`），用户代码里 `mp.Process`/`subprocess.Popen`/C 扩展死循环都收不到；`runtime.py:690-700` 拿到 `SandboxTimeoutError` 后只在 `_probe()`（`runtime.py:784`）不健康时才 `_recover()`（`runtime.py:792`），健康就继续用——残留进程会活着跑。实测还发现：镜像没有 `/bin/kill`、`pkill`、`ps`，信号只能走 `/bin/sh -c` 的内建 kill。
 - **条款**：§4.3 代码执行"wall-clock 超时 + 收割进程树"。
-- **改法**：`_handle_timeout()` 里先 SIGINT、等 500ms、`pkill -TERM -P <pid>`、再 `kill -9 <pid>`；`execute()` 超时分支固定做一次"扫描 runner 后代并 kill"（`ps -eo pid,ppid,comm` 解析后逐个 `kill -9`），仍不健康才 `_recover()`。不要一超时就 restart 容器（2s+ 且丢全部变量），只在必要时才走.
-- **风险**：误杀用户后续进程（但超时语义下本来就该杀）；SIGKILL 后内核不可用必须能可靠落到 `_recover()`。
-- **验证**：`-m sandbox` 加用例：`while True: pass` 或 `subprocess.Popen(["sleep","999"])` → 超时后容器内 `ps` 无残留、下一轮正常执行。
+- **改法**：① `_upload_runner_script` 写入的 runner 正文加前导 `_RUNNER_PREAMBLE`（`signal.signal(SIGINT, default_int_handler)`），让上游的 SIGINT 变成 `KeyboardInterrupt`；② 覆写 `_interrupt_runner()`：先 `_send_sigint()`（`/bin/sh -c 'kill -INT $(cat runner.pid)'`，dash 兼容），再 `_reap_process_tree()`（扫 `/proc/*/stat` 的 PPid 递归收后代，TERM→等 0.3s→KILL）；③ `execute()` 超时分支：中断后 `run("pass", timeout=3)` 探活，仍无响应才 `reset_kernel()`（kill -9 runner + 清命令/结果通道 + 重启 runner），`kernel_resets` 计入 stats；容器本身不重启，变量保留。
+- **代价**：依赖上游 runner 脚本的正文形态（升级 llm-sandbox 需重跑用例）；硬复位会丢变量但保留文件与产物。
+- **验证**：`-m sandbox` 两个用例——`test_timeout_reaps_child_processes`（`os.posix_spawn('/bin/sleep', ['sleep','300'])` + `sleep(300)`：超时后无残留进程、`kernel_resets == 0`、下一轮 `x + 1` 仍得 42）、`test_timeout_resets_unresponsive_kernel`（`os._exit(7)` 让 runner 死掉：`kernel_resets == 1`、stderr 提示"已强制重启内核"、下一轮正常）。真机探针另覆盖 pbkdf2/re/hashlib 等 C 层计算可被 SIGINT 收场。
 
 ### 3.9 P1-4 宿主目录不按用户分桶
 
@@ -340,8 +356,8 @@
 | M2 | P0-2 资源四维（**已实施并验收**） | M1 合并后 | `config.py`、`pool.py`、`runtime.py`、`tests/*`、README §5.2 | ✅ `-m "not pg"` 489 passed / 12 skipped + inspect 核对 `NanoCpus/MemorySwap/Ulimits/Tmpfs` + EFBIG/ENOSPC/OOM 手工验证（2026-11-29） |
 | M3 | P0-4 / P0-3 / P0-5（**已实施并验收**） | 无（互不依赖，可并行） | `app.py`、`auth.py`、`manager.py`、`config.py`、新增 `server/instances.py` | ✅ 单测 `test_instances.py`/`test_sessions_quota.py` + health/detail 与登录退避用例；A/B 实例手工验证见 §7 #8（2026-11-29） |
 | M4 | P1-1 / P1-5（**已实施**） | M3 的配额字段 | `pool.py`、`app.py`、`manager.py`、新增 `server/metrics.py` | ✅ 格式/指标/计数单测（`test_server_metrics.py`、`test_pool_unit.py`）+ `/api/metrics` 鉴权用例（2026-11-29） |
-| M5 | P1-2 / P1-3 / P1-4 | M3 的实例登记 | `pool.py`、`kernel.py`、`session.py`、`ingest.py`、迁移脚本 | 对账单测 + 目录迁移 dry-run + 超时残留测试 |
-| M6 | P2-1(b) / P2-3 | M2 | `runtime.py`、trace 模型 | 与 M2 一起验收；P2-1(a) 单独立项 |
+| M5 | P1-2 / P1-3（**已实施并验收**） | M3 的实例登记 | `kernel.py`、`runtime.py`、`server/instances.py`、`server/metrics.py`、`server/app.py` | ✅ `-m sandbox` 15 passed / 2 skipped + 真机：对账回收死实例容器并记累计计数、超时后进程树无残留且变量保留、卡死内核硬复位后可用（2026-11-29） |
+| M6 | P1-4（宿主目录分桶）/ P2-1(b) / P2-3 | M3 | `session.py`、`ingest.py`、迁移脚本、`runtime.py`、trace 模型 | 目录迁移 dry-run + 两用户交错上传互不可见；P2-1(a) 单独立项 |
 
 - **M1 必须单独一个 PR**：切用户会同时改动上传、技能同步、内核启动三条链路，混在别的改造里出问题无法二分。
 - 每个 PR 都按 `AGENTS.md` 的验证清单跑：`ruff check .`、默认 474 个用例、涉及沙箱层补 `-m sandbox`、涉及技能 `tests/test_skills.py`。
@@ -350,7 +366,7 @@
 
 ---
 
-## 5. 已达标项（31 条，即 §2 中判为"达标"的行）
+## 5. 已达标项（33 条，即 §2 中判为"达标"的行）
 
 - **隔离骨架**：`network_mode=none`（`config.py:115`、`pool.py:75`）、`cap_drop: ALL`（`pool.py:78`）、`no-new-privileges`（`pool.py:80`）、`init=True`（`pool.py:85`）、无宿主挂载、`pids_limit=256`（`pool.py:77`）。
 - **执行身份与资源五维**：容器内 `user: sandbox`（uid 1000，ADR-027）、`nano_cpus`/`memswap_limit`/`pids_limit`、`/sandbox/{data,work,out}` 三个 tmpfs（含 `mode=1777`）与 `ulimits` fsize/nofile（ADR-028）。
@@ -362,6 +378,7 @@
 - **资源参数单一来源**：`runtime_configs()` 被池（`pool.py:216`）与旧路径（`runtime.py:228-230,332`）共用，不存在两处常量漂移。
 - **运维边界（ADR-029）**：`/api/health` 只回存活状态、细节进需登录的 `/api/health/detail`；`--cleanup` 默认 dry-run 且按实例心跳过滤（`server/instances.py`）；每账号会话/轮次配额（`manager.py` `try_begin_turn`/`end_turn`）；登录失败按 用户名+IP 退避，429 + `Retry-After`（`auth.LoginThrottle`）。
 - **可观测性（ADR-030）**：`/api/metrics` 输出 Prometheus 文本（手写、无依赖），覆盖会话/池/排队/取用/回收/销毁失败与「最近一次销毁错误」；销毁失败进重试队列而非静默丢弃；`/api/health/detail` 带 `pool_counters`。
+- **超时三段式与对账审计（ADR-031）**：超时先发 dash 兼容的 `kill -INT`（上游 `-SIGINT` 在 dash 下静默失败，且我们给 runner 正文加了恢复 SIGINT 默认处理的前导），再用 `/proc` 扫 runner 后代 TERM→KILL；中断后探活 3s 仍无响应才 `reset_kernel()` 硬复位内核（不 restart 容器，变量仅在硬复位这一极端场景丢失）。对账结果累加为 `/api/metrics` 的 `sandbox_reconcile_rounds_total`、`sandbox_ghosts_reclaimed_total{kind="dead_instance"|"unlabeled"}`、`sandbox_reconcile_failed_total`，并写「启动/周期对账审计」日志。
 - **静态审查定位正确**：`policy.py` 明确 advisory、语法错误放行、ADR-004 声明"不是安全边界"，与规范 §5.5 一致。
 - **日志**：服务进程日志统一走 `logger`（`--log-file`/`--log-level`）；`print` 只出现在两处非请求路径的 CLI/注入代码——`--cleanup` 的终端输出（`app.py:795-798`）、emit bootstrap 的容器内代码（`kernel.py:39`），另有 `server/history/backfill.py` 的迁移脚本输出。
 
@@ -381,7 +398,7 @@
 
 ## 7. 待实测项（需在可用 Docker 环境复验）
 
-> 下表是初稿（Docker 不可达）时列出的待验证假设，每条给出"不成立时的退路"。**2026-11-29 复验**：#1/#2/#3/#4/#7 已转为"已通过"（结果写在行内）；#8 已用真实 Docker + 实例标签做分档验证；#5/#6 仍未做（复用模式、CPU 限核耗时）。
+> 下表是初稿（Docker 不可达）时列出的待验证假设，每条给出"不成立时的退路"。**2026-11-29 复验**：#1/#2/#3/#4/#7/#9 已转为"已通过"（结果写在行内）；#8 已用真实 Docker + 实例标签做分档验证；#5/#6 仍未做（复用模式、CPU 限核耗时）。
 
 | # | 待验证假设 | 怎么验 | 不成立时的退路 |
 |---|-----------|--------|---------------|
@@ -394,6 +411,8 @@
 | 7 | ✅ **已通过（2026-11-29）**：池预热（`keep_template=True`）与池容器也遵守 `user` 覆盖 | 已跑：本轮测试/探针创建的 pooled 容器（带 `sandbox-agent.pool=1` 与 instance 标签）`Config.User` 全为 `sandbox` | 无需退路：模板与池容器共用同一份 `runtime_configs` |
 | 8 | ✅ **已通过（2026-11-29，标签级）**：心跳文件在多实例共享 `workspace/` 时不误判 | 已跑：写 `workspace/.instances/*.json` 心跳 + 真实容器上挂 `sandbox-agent.instance` 标签，`--cleanup` 预演 0 删除（保留 21），`--cleanup --yes` 只删 32 个死实例残留，活实例容器与 8000 端口 dev server 的池容器均保留 | 未起两个真实 Web 实例（端口级 A/B）；如遇问题可把心跳路径改到 `data/instances/` 或加进程锁 |
 
+| 9 | ✅ **已通过（2026-11-29）**：超时后残留进程可清、变量不丢、卡死内核可自愈 | 已跑：`os.posix_spawn('/bin/sleep', ['sleep','300'])` + `sleep(300)` 超时 → 容器内无残留、`kernel_resets=0`、下一轮 `x+1` 得 42；`os._exit(7)` 让 runner 死掉 → `kernel_resets=1`、stderr 提示硬重启、后续执行正常 | 无需退路：SIGINT 前导 + 进程树收割 + 内核硬复位三层兜底（ADR-031） |
+
 ---
 
 ## 附：核对方法与证据刷新
@@ -401,4 +420,4 @@
 - **版本固定**：判定基于 `llm-sandbox==0.3.46`（`pyproject.toml` 已锁）。升级上游时，`docker.py:383-384` 的 `user` 覆盖行为、`interactive.py:308-317` 的 runner 写入方式、`core/mixins.py:210-265` 的 tar 过滤都可能变——**升级必须重跑 §7 第 1、2、7 项**。
 - **行号会漂移**：证据以"文件 + 函数名/常量名"为准，行号是本次快照；用 `rg 'def runtime_configs' src/` 之类定位后再读。
 - **复跑**：`uv run ruff check .` → `uv run pytest -q -m "not sandbox and not pg"` → `uv run pytest -q -m sandbox`（需镜像 `sandbox-agent-runtime:py313`）。
-- **计数口径**：§2 的 60 条判定（2026-11-29 更新 = 达标 31 / 部分达标 20 / 缺失 6 / 不适用 3；"待实测"不是现状判定，只在 §7 列。
+- **计数口径**：§2 的 60 条判定（2026-11-29 随 M1–M5 更新 = 达标 33 / 部分达标 19 / 缺失 5 / 不适用 3；"待实测"不是现状判定，只在 §7 列。

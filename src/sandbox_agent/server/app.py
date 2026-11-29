@@ -50,6 +50,7 @@ from .instances import (
     CONTAINER_FILTER_LABEL,
     CleanupReport,
     InstanceRegistry,
+    ReconcileState,
     reconcile_containers,
 )
 from .manager import SessionCapacityError, SessionManager, WebSession
@@ -252,6 +253,7 @@ def create_app(
     pool: LeasePool | None = None,
     backend: Any | None = None,
     instance_id: str | None = None,
+    reconcile_state: ReconcileState | None = None,
 ) -> FastAPI:
     """``agent_factory`` / ``pool`` / ``backend`` 用于测试注入；生产走默认实现。
 
@@ -323,6 +325,9 @@ def create_app(
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",
     )
+    # 对账累计结果：main() 的启动对账与心跳线程都会写，/api/metrics 读（ADR-031）
+    reconcile_state = reconcile_state or ReconcileState()
+    app.state.reconcile_state = reconcile_state
 
     if settings.auth_enabled:
 
@@ -384,6 +389,7 @@ def create_app(
             "running_turns": manager.running_turns(),
             "pool": manager.pool_stats(),
             "pool_counters": manager.pool_metrics(),
+            "reconcile": reconcile_state.snapshot(),
         }
 
     @app.get("/api/metrics")
@@ -396,6 +402,7 @@ def create_app(
             max_sessions=settings.max_sessions,
             max_sessions_per_user=settings.max_sessions_per_user,
             turns=manager.running_turns(),
+            reconcile=reconcile_state.snapshot(),
         )
         return Response(content=body, media_type=METRICS_CONTENT_TYPE)
 
@@ -904,6 +911,9 @@ def main() -> None:
         Path(args.log_file).resolve() if args.log_file else "仅控制台",
     )
 
+    # 先建对账状态：main() 的启动对账与心跳线程都会往里记，/api/metrics 读它
+    reconcile_state = ReconcileState()
+
     # 实例登记 + 幽灵容器对账：容器标签里的 instance 与 workspace/.instances 心跳
     # 必须同一个 id，否则对账分不清"我的残留"和"别人的活容器"（ADR-029）
     registry: InstanceRegistry | None = None
@@ -916,31 +926,48 @@ def main() -> None:
             registry = None
         if registry is not None:
 
+            def _record(report: CleanupReport, origin: str) -> None:
+                """把对账结果计入指标并留审计日志（ADR-031）。"""
+                reconcile_state.record(report)
+                if report.removed or report.failed:
+                    logger.info(
+                        "%s对账审计：%s（累计回收 死实例 %d / 无标签 %d，失败 %d）",
+                        origin,
+                        report.summary(),
+                        report.removed_dead,
+                        report.removed_unlabeled,
+                        report.failed,
+                    )
+
             def _reconcile_once() -> None:
                 assert registry is not None
                 report = reconcile_containers(
                     _docker_client(), live_ids=registry.live_ids(), dry_run=False
                 )
-                if report.removed or report.failed:
-                    logger.info("周期对账：%s", report.summary())
+                _record(report, "周期")
 
             try:
                 report = reconcile_containers(
                     _docker_client(), live_ids=registry.live_ids(), dry_run=False
                 )
-                if report.total:
-                    logger.info("启动对账：%s", report.summary())
+                _record(report, "启动")
             except Exception:  # noqa: BLE001 - 对账失败不该拦住服务启动
                 logger.warning("启动对账失败", exc_info=True)
             registry.start(reconcile=_reconcile_once)
     else:
         logger.warning("Docker 不可用：跳过实例登记与幽灵容器对账")
 
+    application = create_app(
+        settings,
+        instance_id=registry.instance_id if registry else None,
+        reconcile_state=reconcile_state,
+    )
+
     import uvicorn
 
     try:
         uvicorn.run(
-            create_app(settings, instance_id=registry.instance_id if registry else None),
+            application,
             host=args.host,
             port=args.port,
             log_level=args.log_level,

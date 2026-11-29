@@ -16,7 +16,9 @@ import pytest
 
 from sandbox_agent.server.instances import (
     INSTANCE_LABEL,
+    CleanupReport,
     InstanceRegistry,
+    ReconcileState,
     reconcile_containers,
 )
 
@@ -199,3 +201,40 @@ def test_summary_mentions_counts() -> None:
     text = report.summary()
     assert "1 个沙箱容器" in text
     assert "死实例残留 1 个" in text
+
+
+def test_reconcile_state_accumulates_rounds() -> None:
+    """对账累计结果：多轮相加、last_removed 只记最近一轮（/api/metrics 用）。"""
+    state = ReconcileState()
+    state.record(CleanupReport(total=4, kept_live=1, removed_dead=2, removed_unlabeled=1, failed=1))
+    state.record(CleanupReport(total=2, kept_live=2, removed_dead=0, removed_unlabeled=0))
+
+    snapshot = state.snapshot()
+
+    assert snapshot["rounds_total"] == 2
+    assert snapshot["ghosts_reclaimed_dead"] == 2
+    assert snapshot["ghosts_reclaimed_unlabeled"] == 1
+    assert snapshot["failed_total"] == 1
+    assert snapshot["last_removed"] == 0
+
+
+def test_reconcile_state_is_safe_under_concurrency() -> None:
+    """心跳线程与 HTTP 线程会同时读写；计数不能丢。"""
+    import threading
+
+    state = ReconcileState()
+    report = CleanupReport(total=1, removed_dead=1)
+
+    def worker() -> None:
+        for _ in range(200):
+            state.record(report)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    snapshot = state.snapshot()
+    assert snapshot["rounds_total"] == 800
+    assert snapshot["ghosts_reclaimed_dead"] == 800

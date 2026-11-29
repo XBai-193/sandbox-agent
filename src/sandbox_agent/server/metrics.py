@@ -57,6 +57,7 @@ def render_prometheus(
     max_sessions: int,
     max_sessions_per_user: int,
     turns: int,
+    reconcile: dict[str, Any] | None = None,
 ) -> str:
     """把会话/池状态渲染成 Prometheus 文本格式（末尾换行）。"""
     lines: list[str] = []
@@ -119,4 +120,31 @@ def render_prometheus(
             "gauge",
             [({"error": str(last_error)}, 1)],
         )
+
+    # 幽灵容器对账（ADR-031）：看的是"同机死实例留下的容器被回收了多少"，
+    # 与 P1-2 的验收口径一致（kill -9 重启后计数必须涨）。
+    reconcile = reconcile or {}
+    lines += _metric(
+        "sandbox_reconcile_rounds_total",
+        "累计对账轮数",
+        "counter",
+        [({}, _number(reconcile.get("rounds_total")))],
+    )
+    ghosts = [
+        ({"kind": "dead_instance"}, _number(reconcile.get("ghosts_reclaimed_dead"))),
+        ({"kind": "unlabeled"}, _number(reconcile.get("ghosts_reclaimed_unlabeled"))),
+    ]
+    lines += _metric("sandbox_ghosts_reclaimed_total", "累计回收的幽灵容器数", "counter", ghosts)
+    lines += _metric(
+        "sandbox_reconcile_failed_total",
+        "累计对账删除失败的容器数",
+        "counter",
+        [({}, _number(reconcile.get("failed_total")))],
+    )
+    lines += _metric(
+        "sandbox_reconcile_last_removed",
+        "最近一轮对账回收的容器数",
+        "gauge",
+        [({}, _number(reconcile.get("last_removed")))],
+    )
     return "\n".join(lines) + "\n"

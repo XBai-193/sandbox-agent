@@ -54,6 +54,40 @@ class CleanupReport:
         )
 
 
+class ReconcileState:
+    """累计的对账结果，供 ``/api/metrics`` 与审计日志使用（ADR-031）。
+
+    对账线程与 ``--cleanup`` 都可能写、HTTP 线程会读，所以内部加锁；重启清零
+    （进程内计数器，与 ADR-030 的口径一致）。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._rounds = 0
+        self._removed_dead = 0
+        self._removed_unlabeled = 0
+        self._failed = 0
+        self._last_removed = 0
+
+    def record(self, report: CleanupReport) -> None:
+        with self._lock:
+            self._rounds += 1
+            self._removed_dead += report.removed_dead
+            self._removed_unlabeled += report.removed_unlabeled
+            self._failed += report.failed
+            self._last_removed = report.removed
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "rounds_total": self._rounds,
+                "ghosts_reclaimed_dead": self._removed_dead,
+                "ghosts_reclaimed_unlabeled": self._removed_unlabeled,
+                "failed_total": self._failed,
+                "last_removed": self._last_removed,
+            }
+
+
 class InstanceRegistry:
     """本进程的实例心跳。只读写 workspace 下的小文件，不依赖 Docker。"""
 

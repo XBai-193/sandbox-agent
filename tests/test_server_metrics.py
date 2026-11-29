@@ -70,3 +70,29 @@ def test_metrics_without_pool_reports_disabled(settings: Settings) -> None:
         body = client.get("/api/metrics").text
     assert "sandbox_pool_enabled 0" in body
     assert "sandbox_pool_acquire_total 0" in body
+
+
+def test_metrics_include_reconcile_counters(settings: Settings) -> None:
+    """对账指标必须出现在抓取端点上（幽灵容器回收数，ADR-031）。
+
+    这里直接构造 app 并把 ``application.state.reconcile_state`` 喂一轮假报告，
+    等价于启动对账/周期对账已经跑过一轮。
+    """
+    from sandbox_agent.server.instances import CleanupReport, ReconcileState
+
+    state = ReconcileState()
+    state.record(
+        CleanupReport(total=5, kept_live=2, removed_dead=2, removed_unlabeled=1, failed=0)
+    )
+    app = create_app(
+        settings.model_copy(update={"pool_enabled": False}),
+        agent_factory=lambda session: None,
+        reconcile_state=state,
+    )
+    with TestClient(app) as client:
+        body = client.get("/api/metrics").text
+    assert "sandbox_reconcile_rounds_total 1" in body
+    assert 'sandbox_ghosts_reclaimed_total{kind="dead_instance"} 2' in body
+    assert 'sandbox_ghosts_reclaimed_total{kind="unlabeled"} 1' in body
+    assert "sandbox_reconcile_failed_total 0" in body
+    assert "sandbox_reconcile_last_removed 3" in body
