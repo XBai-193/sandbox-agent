@@ -964,3 +964,59 @@ emit("total", total)        # 宿主收到 @@EMIT@@ total<TAB>2815766
 `tests/test_session_lazy.py`（缺失宿主副本不阻塞、重传替换）、
 `tests/test_file_tools.py`（工具容错与失效提示）、`tests/test_config_errors.py`
 （容器 404 不再误判）、`tests/test_server_api.py`（`/files` 的 `available`）。
+
+## ADR-027 容器以非 root 用户运行：覆盖 llm-sandbox 的 user，移除 DAC_OVERRIDE
+
+**背景**：镜像 `docker/Dockerfile` 里已经 `useradd` 了 uid 1000 的 `sandbox` 并 `USER sandbox`，
+但容器的实际执行用户一直是 root：llm-sandbox 的 Docker 后端建容器时硬编码
+`{"user": "root"}`，紧接着 `container_config.update(self.config.runtime_configs)`
+（`.venv/.../llm_sandbox/docker.py:383-384`）。我们此前没传 `user`，镜像里的 `USER` 就被覆盖了。
+于是 ADR-005 只能加回 `DAC_OVERRIDE`——cap 已丢光，root 要写属主 uid 1000 的 `/sandbox/*`
+只能靠这一项。README 安全表写的"非 root"实际没落地
+（详见 `docs/sandbox-gap-analysis.md` P0-1）。
+
+**决策**：
+
+1. `sandbox/pool.py::runtime_configs()` 显式返回 `"user": "sandbox"`。上游是先写 root
+   再 `update(runtime_configs)`，所以不用改源码、不用子类化，池容器与 CLI 自建容器
+   共用同一份配置。
+2. 删掉 `cap_add: ["DAC_OVERRIDE"]`，`cap_drop: ["ALL"]` 保持不变。
+3. 两处配套改动（缺一个交互内核就起不来）：
+   - **上传件权限**：`put_archive` 落盘的属主是 root，权限位取自 tar 成员；宿主侧 0600 的
+     暂存件在容器里 uid 1000 读不到。`sandbox/runtime.py::_copy_to_runtime()` 统一在
+     上传前 `chmod 0644`，覆盖上传、技能同步、租约重放四个调用点。
+   - **runner 脚本**：上游 `interactive._upload_runner_script()` 用 `NamedTemporaryFile`（0600）
+     + `put_archive`，落盘 root:0600。`sandbox/kernel.py::CleanKernelSession._upload_runner_script()`
+     覆写为"由容器用户执行 python 自己写文件 + chmod 0644"，不再走 `put_archive`；
+     脚本正文用 base64 传递，避免引号/换行被 shell 二次解释。
+
+**代价**：
+
+- 依赖上游两个内部事实：`container_config.update(runtime_configs)` 的覆盖顺序、模块常量
+  `_INTERACTIVE_RUNNER_SCRIPT`。升级 llm-sandbox（现钉 `0.3.46`）时必须重看这两处。
+- 容器内不再有任何 capability：所有"写 root 属主路径"的操作都会失败，
+  `_RESET_SCRIPT` 里的 `rm -rf /root/*` 变成 no-op（无害，容器本就是一次性的）。
+- 上游 `docker.py::_ensure_ownership()`（按 `user` 做 `chown -R`）在 cap 全丢后会失败，
+  但它不检查退出码、也不参与功能路径，实测不影响。
+- 上传件放宽到 0644：同容器内其他进程可读（一次性容器、单租户，可接受）。
+
+**否决**：
+
+- 继续 root + `DAC_OVERRIDE`：违背最小权限，与 README 安全表的声明不符。
+- 改 llm-sandbox 源码或打 patch：池化已经依赖它的私有成员，再改源码会把升级成本推得更高。
+- 子类覆盖 `DockerSandbox.create_container`：比覆盖一个 upload 钩子面大得多，且要跟进上游
+  `container_config` 的演进。
+- 把 `/sandbox/*` 改成 0777 或 chown 到 root：只是换一种写法承认"容器内仍是 root"。
+
+**验证**：`tests/test_pool_unit.py::test_runtime_configs_runs_as_non_root`（配置快照，防止
+`user` 被删或 `DAC_OVERRIDE` 被加回）、`tests/test_kernel_reset.py::
+test_runner_script_is_written_by_container_user` 与 `..._write_failure_raises`、
+`tests/test_runtime_lease.py::test_upload_relaxes_host_permissions_for_container_user`（POSIX）。
+
+**容器级验收（2026-11-29 完成）**：`pytest -q -m sandbox` = 12 passed / 2 skipped（跳过的是缺
+`data/ntn1.json` 与未开 MCP live），`-m "not pg"` = 486 passed / 12 skipped。真实容器上复核：
+`Config.User=sandbox`、`CapAdd` 为空、`CapDrop=["ALL"]`、`id -u`=1000、`/proc/1/status` Uid=1000、
+`CapEff=0`、`/sandbox/.interactive/runner.py` 为 `sandbox:sandbox 644`、宿主 0600 的上传件容器内
+pandas 可读、技能脚本经 `runpy` 可执行、多轮会话变量连续、产物正常回写、会话关闭后容器被销毁。
+本次未改 `Dockerfile`，未重建镜像即通过；Linux 宿主在严格 umask 下的 tar 成员权限由
+`_relax_permissions()` 兜底（Windows 宿主实测落成 0666）。

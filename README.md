@@ -10,7 +10,7 @@
 | ---------------------------------- | ---------------------------------------------------------------- |
 | 上传并分析 Excel / CSV / JSON / Parquet | 宿主校验后拷入 `/sandbox/data`，容器内 pandas 读取                            |
 | 多轮追问、复用上轮变量                        | `InteractiveSandboxSession` 常驻 IPython 内核；会话向容器池租容器，租约内变量保留      |
-| 安全隔离                               | 断网、`cap_drop: ALL`、`no-new-privileges`、内存/PID 上限、非 root 镜像、无宿主挂载 |
+| 安全隔离                               | 断网、`cap_drop: ALL`、`no-new-privileges`、内存/PID 上限、容器内非 root 用户（uid 1000）、无宿主挂载 |
 | 异常处理                               | 超时/容器失联/内核崩溃分别映射退出码，自动重建并**明确告知状态丢失**                            |
 | 结果回显                               | 结构化文本协议（状态/耗时/stdout/stderr/产物/下一步）                              |
 | 图表与导出                              | 写 `/sandbox/out`，执行后自动回传到 `workspace/<会话>/artifacts/`            |
@@ -257,11 +257,11 @@ sandbox-agent/
 
 ```python
 runtime_configs = {
+    "user": "sandbox",                          # 容器内非 root（覆盖上游硬编码的 root），见下
     "network_mode": "none",                     # 完全断网：注入的代码无法外传数据
     "mem_limit": "2g",                          # 内存上限
     "pids_limit": 256,                          # 限制 fork 炸弹
     "cap_drop": ["ALL"],                        # 丢弃 CHOWN/NET_RAW/SYS_ADMIN...
-    "cap_add": ["DAC_OVERRIDE"],                # 仅保留绕过文件权限位，见下
     "security_opt": ["no-new-privileges:true"],  # 阻断 setuid 提权
     "tmpfs": {"/tmp": "rw,nosuid,size=128m"},   # 临时目录限容
     "init": True,                               # tini 回收僵尸进程
@@ -287,10 +287,13 @@ runtime_configs = {
 > `MEM_LIMIT` 是**每容器**上限：`POOL_SIZE × MEM_LIMIT` 只是理论上限，  
 > 不是实际占用；开发机建议 `MEM_LIMIT=1g`、`POOL_SIZE=4`。
 
-**为什么必须加回 `DAC_OVERRIDE`**：llm-sandbox 的 Docker 后端把容器用户硬编码为 `root`  
-（`docker.py` 里 `"user": "root"`），而镜像里的工作目录属于 uid 1000。丢弃全部 capability 后，  
-root 也无法写入这些目录，交互内核会以 `Failed to start interactive runtime` 起不来。  
-只加回这一项、其余保持丢弃，与上游官方示例一致；残余风险见 §6。
+**为什么容器内是非 root 用户**：llm-sandbox 的 Docker 后端建容器时把用户硬编码为 `root`  
+（`docker.py` 里 `"user": "root"`），但它随后 `container_config.update(runtime_configs)`，  
+所以我们显式传 `"user": "sandbox"`（镜像里 `useradd` 的 uid 1000）就能覆盖，不必改上游源码。  
+切到非 root 后 `cap_drop: ALL` 已经足够，不再需要 `DAC_OVERRIDE`（ADR-027）。两处配套改动缺一不可：  
+上传文件的宿主暂存件统一放宽到 0644（[`_relax_permissions`](src/sandbox_agent/sandbox/runtime.py)），  
+交互内核的 runner 脚本改由容器用户自己写（`CleanKernelSession._upload_runner_script`）——  
+上游用宿主 0600 临时文件 + `put_archive`，非 root 读不到，会以 `Failed to start interactive runtime` 失败。
 
 
 ### 5.3 三种启动方式
@@ -388,7 +391,7 @@ sandbox-agent-web --port 8000      # 启动时自动建表（pg_setup_on_start�
 | 层     | 机制                                                        | 挡住什么                      | 局限                             |
 | ----- | --------------------------------------------------------- | ------------------------- | ------------------------------ |
 | 1 意图  | `policy.py` AST 审查                                        | 联网导入、子进程、越界删除、敏感路径、动态执行告警 | **advisory**：只拒绝明显危险，不防精心构造的绕过 |
-| 2 运行时 | 断网 + 丢 cap + 非 root 镜像 + 资源上限 + 无宿主挂载 + no-new-privileges | 数据外传、提权、宿主机文件访问、资源耗尽      | 容器逃逸类 0day 无法防                 |
+| 2 运行时 | 断网 + 丢 cap + 容器内非 root 用户（uid 1000）+ 资源上限 + 无宿主挂载 + no-new-privileges | 数据外传、提权、宿主机文件访问、资源耗尽      | 容器逃逸类 0day 无法防                 |
 | 3 供应链 | 镜像构建期冻结依赖 + 运行期 `PIP_NO_INDEX=1` + 无网络                    | 运行时装包、拉二阶段载荷              | 镜像本身需可信构建                      |
 | 4 人工  | 产物落盘路径 + JSONL 轨迹（含代码正文与 stdout 尾部，可回放整轮）+ 敏感操作拒绝说明          | 事后追责、复现、回归                | 需要人看                           |
 
@@ -396,7 +399,7 @@ sandbox-agent-web --port 8000      # 启动时自动建表（pg_setup_on_start�
 
 | 风险                     | 现状                     | 缓解建议                                                               |
 | ---------------------- | ---------------------- | ------------------------------------------------------------------ |
-| 容器内 root（DAC_OVERRIDE） | llm-sandbox 硬编码 uid 0  | 生产可换 rootless Podman 或 k8s + `runAsNonRoot`，并给 llm-sandbox 提 issue |
+| 容器内多租户共享 uid 1000 与可写层 | 一次性容器 + 每次租借重启清目录；非 root 已落地 | 复用模式（`POOL_REUSE_CONTAINERS=1`）下无法证明残留干净；高合规场景换 rootless Podman 或 k8s + `runAsNonRoot` |
 | 数据内容注入（表格里藏指令）         | 无法根除                   | 断网 + 产物需人工确认；敏感数据先脱敏再上传                                            |
 | 产物携带敏感信息               | 自动回传不过滤                | 回传目录与告警接入 DLP；必要时关闭自动回传                                            |
 | 内核/运行时 0day            | 无法防                    | 及时升级 Docker Engine；高风险场景加 gVisor/Kata                              |
