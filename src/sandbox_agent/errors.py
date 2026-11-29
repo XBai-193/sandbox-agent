@@ -20,7 +20,7 @@ def explain_model_error(exc: BaseException) -> str | None:
     ):
         return (
             "沙箱容器已失效（可能被回收或外部删除），系统会在下次使用时自动重建并重放"
-            "已上传文件；若持续失败，请检查 Docker 与 /api/health 的 pool 指标。"
+            "已上传文件；若持续失败，请检查 Docker 与 /api/health/detail 的 pool 指标。"
         )
     if "cannot connect to the docker daemon" in lowered or "error while fetching server api" in lowered:
         return "连不上 Docker：确认 Docker Desktop 已启动，或检查 DOCKER_HOST 是否指向正确的端点。"

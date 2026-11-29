@@ -36,6 +36,7 @@ from .auth import (
     AUTH_COOKIE,
     PUBLIC_PATHS,
     USERNAME_RE,
+    LoginThrottle,
     dummy_hash,
     hash_password,
     issue_token,
@@ -45,6 +46,12 @@ from .auth import (
     verify_password,
 )
 from .history import make_history_store
+from .instances import (
+    CONTAINER_FILTER_LABEL,
+    CleanupReport,
+    InstanceRegistry,
+    reconcile_containers,
+)
 from .manager import SessionCapacityError, SessionManager, WebSession
 
 logger = logging.getLogger(__name__)
@@ -242,6 +249,7 @@ def create_app(
     agent_factory: Any | None = None,
     pool: LeasePool | None = None,
     backend: Any | None = None,
+    instance_id: str | None = None,
 ) -> FastAPI:
     """``agent_factory`` / ``pool`` / ``backend`` 用于测试注入；生产走默认实现。
 
@@ -255,7 +263,13 @@ def create_app(
         from .history.pg import build_pg_backend
 
         backend = build_pg_backend(settings)
-    lease_pool = pool if pool is not None else (LeasePool(settings) if settings.pool_enabled else None)
+    # 实例 id 同时用于容器标签（幽灵容器对账）与 workspace/.instances 心跳文件；
+    # 由 main() 与 InstanceRegistry 共享同一个值（ADR-029）
+    lease_pool = (
+        pool
+        if pool is not None
+        else (LeasePool(settings, instance_id=instance_id) if settings.pool_enabled else None)
+    )
     tracer_factory: Any | None = None
     if backend is not None and settings.trace_backend in {"pg", "both"}:
         from ..trace import FanoutTracer, Tracer
@@ -281,6 +295,10 @@ def create_app(
     # 登录关闭时不碰 secret 文件、也不包 middleware：单用户/CI 路径零变化。
     # 开启时 secret 缺失会自动生成并固化到 workspace/.auth_secret（重启不掉登录态）
     auth_secret = load_or_create_secret(settings) if settings.auth_enabled else b""
+    login_throttle = LoginThrottle(
+        max_failures=settings.login_max_failures,
+        window_s=float(settings.login_window_s),
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> Iterator[None]:
@@ -342,6 +360,17 @@ def create_app(
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
+        """探针端点：只回存活状态。
+
+        2026-11 之前这里回模型名、端点、has_key、会话数与池指标——等于把部署
+        细节公开给任何能访问端口的人。细节挪到 /api/health/detail（登录开启时
+        需要有效 cookie），见 ADR-029。
+        """
+        return {"status": "ok"}
+
+    @app.get("/api/health/detail")
+    def health_detail() -> dict[str, Any]:
+        """运维/调试用的完整状态；登录开启时 middleware 会要求 cookie。"""
         return {
             "status": "ok",
             "model": settings.model,
@@ -349,6 +378,8 @@ def create_app(
             "has_key": settings.resolve_api_key() is not None,
             "sessions": manager.count,
             "max_sessions": settings.max_sessions,
+            "max_sessions_per_user": settings.max_sessions_per_user,
+            "running_turns": manager.running_turns(),
             "pool": manager.pool_stats(),
         }
 
@@ -376,16 +407,31 @@ def create_app(
         return {"ok": True, "username": payload.username}
 
     @app.post("/api/auth/login")
-    def auth_login(payload: LoginIn, response: Response) -> dict[str, str]:
+    def auth_login(payload: LoginIn, response: Response, request: Request) -> dict[str, str]:
         if not settings.auth_enabled:
             raise HTTPException(400, "登录未启用")
+        # 按 用户名+客户端IP 记失败：只认 TCP 对端地址，不信 X-Forwarded-For
+        # （否则攻击者伪造头就能绕过退避）；反代场景的全局限速交给网关
+        client_host = request.client.host if request.client is not None else "unknown"
+        throttle_key = f"{payload.username}|{client_host}"
+        retry_after = login_throttle.retry_after(throttle_key)
+        if retry_after is not None:
+            logger.warning("登录退避中：%s（客户端 %s）", payload.username, client_host)
+            raise HTTPException(
+                429,
+                "登录失败次数过多，请稍后再试",
+                headers={"Retry-After": str(int(retry_after))},
+            )
         stored = user_store.get_hash(payload.username)
         if stored is None:
             # 不存在的用户名也跑一次等价哈希：否则响应耗时会泄露"这个名字存在吗"
             verify_password(payload.password, dummy_hash())
+            login_throttle.record_failure(throttle_key)
             raise HTTPException(401, "用户名或密码错误")
         if not verify_password(payload.password, stored):
+            login_throttle.record_failure(throttle_key)
             raise HTTPException(401, "用户名或密码错误")
+        login_throttle.reset(throttle_key)
         ttl = settings.auth_token_ttl_hours * 3600
         response.set_cookie(
             AUTH_COOKIE,
@@ -572,6 +618,15 @@ def create_app(
         web_session = resolve(session_id)
         if not web_session.lock.acquire(blocking=False):
             raise HTTPException(409, "上一条还在处理中，请稍候")
+        owner = web_session.owner
+        if not manager.try_begin_turn(owner):
+            # 单用户多标签页刷轮次会占容器：按账号挡住（ADR-029）
+            web_session.lock.release()
+            raise HTTPException(
+                429,
+                "同时进行的任务数已达上限，请等上一轮结束后再试",
+                headers={"Retry-After": "5"},
+            )
 
         events: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
 
@@ -669,11 +724,15 @@ def create_app(
                 emit("error", {"message": f"{type(exc).__name__}: {exc}", "hint": ""})
             finally:
                 runtime.on_artifact = None
-                web_session.touch()
-                # 历史落盘：重启后这一轮还能被回看，也能接着追问
-                manager.persist(web_session, new_messages=fresh)
-                events.put(None)
-                web_session.lock.release()
+                try:
+                    web_session.touch()
+                    # 历史落盘：重启后这一轮还能被回看，也能接着追问
+                    manager.persist(web_session, new_messages=fresh)
+                finally:
+                    # 配额与锁必须无条件释放：persist 失败也不能把会话卡在 409
+                    manager.end_turn(owner)
+                    events.put(None)
+                    web_session.lock.release()
 
         def stream() -> Iterator[str]:
             threading.Thread(target=work, name=f"turn-{session_id}", daemon=True).start()
@@ -733,23 +792,35 @@ def _list_artifacts(web_session: WebSession, session_id: str) -> list[dict[str, 
     return items
 
 
-def _sandbox_containers() -> list[Any]:
+def _docker_client() -> Any:
     import docker
 
-    client = docker.from_env()
-    return client.containers.list(all=True, filters={"label": "sandbox-agent=runtime"})
+    return docker.from_env()
 
 
-def cleanup_containers() -> int:
-    """回收残留沙箱容器（进程被强杀时才会用到）。"""
-    removed = 0
-    for container in _sandbox_containers():
-        try:
-            container.remove(force=True)
-            removed += 1
-        except Exception:  # noqa: BLE001 - 单个失败不影响其余
-            continue
-    return removed
+def _sandbox_containers() -> list[Any]:
+    return _docker_client().containers.list(
+        all=True, filters={"label": CONTAINER_FILTER_LABEL}
+    )
+
+
+def cleanup_containers(
+    settings: Settings,
+    *,
+    client: Any | None = None,
+    live_ids: set[str] | None = None,
+    dry_run: bool = False,
+) -> CleanupReport:
+    """回收"死实例"残留的沙箱容器；``dry_run`` 只统计不删除（ADR-029）。
+
+    只删心跳过期实例的容器与无标签旧容器，绝不碰活实例的池——同机跑多个
+    sandbox-agent-web 时，旧版"全量 remove(force=True)"会误杀别人的容器。
+    """
+    return reconcile_containers(
+        client or _docker_client(),
+        live_ids=live_ids if live_ids is not None else InstanceRegistry(settings.workspace_dir).live_ids(),
+        dry_run=dry_run,
+    )
 
 
 def main() -> None:
@@ -768,15 +839,27 @@ def main() -> None:
         help="日志文件路径；传空字符串则只输出到控制台",
     )
     parser.add_argument("--access-log", action="store_true", help="额外打印每条 HTTP 请求")
-    parser.add_argument("--cleanup", action="store_true", help="清理残留的沙箱/池容器后退出")
+    parser.add_argument(
+        "--cleanup",
+        action="store_true",
+        help="回收死实例残留的沙箱容器后退出（默认只预演，加 --yes 才删）",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="配合 --cleanup：真正删除；不带时只打印会删哪些（防误删别的实例）",
+    )
     args = parser.parse_args()
 
+    settings = Settings()
+
     if args.cleanup:
-        count = cleanup_containers()
-        print(f"已清理 {count} 个残留容器")
+        report = cleanup_containers(settings, dry_run=not args.yes)
+        print(report.summary())
+        if not args.yes and report.removed:
+            print("以上为预演；确认后加 --yes 真正删除")
         return
 
-    settings = Settings()
     setup_logging(args.log_level, args.log_file or None, access_log=args.access_log)
 
     logger.info("Agent 服务启动 → http://%s:%d", args.host, args.port)
@@ -805,20 +888,52 @@ def main() -> None:
         Path(args.log_file).resolve() if args.log_file else "仅控制台",
     )
 
-    leftover = len(_sandbox_containers()) if _docker_available() else 0
-    if leftover:
-        logger.warning("发现 %d 个残留沙箱容器，可运行 sandbox-agent-web --cleanup 回收", leftover)
+    # 实例登记 + 幽灵容器对账：容器标签里的 instance 与 workspace/.instances 心跳
+    # 必须同一个 id，否则对账分不清"我的残留"和"别人的活容器"（ADR-029）
+    registry: InstanceRegistry | None = None
+    if _docker_available():
+        registry = InstanceRegistry(settings.workspace_dir, port=args.port)
+        try:
+            registry.register()
+        except OSError:
+            logger.warning("写实例心跳失败，本次跳过幽灵容器对账", exc_info=True)
+            registry = None
+        if registry is not None:
+
+            def _reconcile_once() -> None:
+                assert registry is not None
+                report = reconcile_containers(
+                    _docker_client(), live_ids=registry.live_ids(), dry_run=False
+                )
+                if report.removed or report.failed:
+                    logger.info("周期对账：%s", report.summary())
+
+            try:
+                report = reconcile_containers(
+                    _docker_client(), live_ids=registry.live_ids(), dry_run=False
+                )
+                if report.total:
+                    logger.info("启动对账：%s", report.summary())
+            except Exception:  # noqa: BLE001 - 对账失败不该拦住服务启动
+                logger.warning("启动对账失败", exc_info=True)
+            registry.start(reconcile=_reconcile_once)
+    else:
+        logger.warning("Docker 不可用：跳过实例登记与幽灵容器对账")
 
     import uvicorn
 
-    uvicorn.run(
-        create_app(settings),
-        host=args.host,
-        port=args.port,
-        log_level=args.log_level,
-        log_config=None,  # 用我们自己的 handler，避免 uvicorn 覆盖格式
-        access_log=args.access_log,
-    )
+    try:
+        uvicorn.run(
+            create_app(settings, instance_id=registry.instance_id if registry else None),
+            host=args.host,
+            port=args.port,
+            log_level=args.log_level,
+            log_config=None,  # 用我们自己的 handler，避免 uvicorn 覆盖格式
+            access_log=args.access_log,
+        )
+    finally:
+        if registry is not None:
+            registry.unregister()
 
 
 def _docker_available() -> bool:

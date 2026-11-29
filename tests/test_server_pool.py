@@ -1,4 +1,4 @@
-"""HTTP 层与池的协作：建会话不占容器、池满推 queued、health 暴露池指标。"""
+"""HTTP 层与池的协作：建会话不占容器、池满推 queued、health/detail 暴露池指标。"""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ def test_health_reports_pool(settings: Settings, fake_pool: FakePool) -> None:
     pool = LeasePool(settings.model_copy(update={"pool_size": 2, "pool_prewarm": 0}), pool=fake_pool)
     app = _app(settings, pool)
     with TestClient(app) as client:
-        payload = client.get("/api/health").json()
+        payload = client.get("/api/health/detail").json()
         assert payload["pool"]["enabled"] is True
         assert payload["pool"]["max"] == 2
         assert payload["pool"]["in_use"] == 0
@@ -53,7 +53,7 @@ def test_create_session_does_not_hold_a_container(settings: Settings, fake_pool:
         created = client.post("/api/sessions")
         assert created.status_code == 200, created.text
         assert created.json()["queue_timeout_s"] == settings.pool_acquire_timeout_s
-        assert client.get("/api/health").json()["pool"]["in_use"] == 0
+        assert client.get("/api/health/detail").json()["pool"]["in_use"] == 0
         assert fake_pool.busy == []
 
 

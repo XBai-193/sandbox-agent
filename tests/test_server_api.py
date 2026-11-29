@@ -28,10 +28,19 @@ def client(settings: Settings) -> TestClient:
     return TestClient(create_app(settings))
 
 
-def test_health(client: TestClient) -> None:
-    payload = client.get("/api/health").json()
+def test_health_is_minimal(client: TestClient) -> None:
+    """探针端点只回存活状态：模型名/端点/会话数都挪到 /api/health/detail（ADR-029）。"""
+    assert client.get("/api/health").json() == {"status": "ok"}
+
+
+def test_health_detail_reports_runtime(client: TestClient) -> None:
+    payload = client.get("/api/health/detail").json()
     assert payload["status"] == "ok"
     assert payload["sessions"] == 0
+    assert payload["max_sessions"] >= 1
+    assert payload["max_sessions_per_user"] >= 1
+    assert payload["running_turns"] == 0
+    assert "pool" in payload
 
 
 def test_unknown_session_returns_404(client: TestClient) -> None:

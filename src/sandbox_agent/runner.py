@@ -641,7 +641,7 @@ def execute_turn(
         )
         return TurnOutcome(
             error=error,
-            hint="稍后重试；若持续出现，检查 Docker 是否运行，并看 /api/health 的 pool 指标。",
+            hint="稍后重试；若持续出现，检查 Docker 是否运行，并看 /api/health/detail 的 pool 指标。",
             elapsed_s=round(time.perf_counter() - queued_at, 2),
         )
 

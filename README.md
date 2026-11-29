@@ -544,9 +544,9 @@ e2e 用**脚本模型**（`tests/scripted_model.py`）替代真实 LLM，确定�
 | `warning: VIRTUAL_ENV ... does not match the project environment path .venv`      | `uv run` 没被授权使用当前激活的 C 盘环境，会改用 D 盘 `.venv`                                                    | 同上；或加 `--active`；或设 `UV_PROJECT_ENVIRONMENT`                                                                                                       |
 | `docker build` 拉不到 `python:3.13-slim`                                             | Docker Hub 不可达                                                                                | 先从镜像站拉取再打标签，或配 registry mirror                                                                                                                     |
 | `Failed to install interactive dependencies`                                      | 镜像里没有 llm-sandbox 期望的 `.sandbox-venv`                                                         | 用本项目 Dockerfile 重建（已预创建 `--system-site-packages` 的 venv）                                                                                           |
-| `Failed to start interactive runtime`                                             | 容器内无法写 `/sandbox`                                                                             | 检查 `cap_add: DAC_OVERRIDE` 是否被删掉                                                                                                                   |
+| `Failed to start interactive runtime`                                             | 容器用户写不进 `/sandbox/.interactive`（M1 之后容器内是非 root）                                       | 确认 `runtime_configs` 仍是 `user: sandbox`、镜像里 `/sandbox` 归 uid 1000；见 ADR-027 |
 | `uv sync` 报 `failed to remove ... sandbox-agent.exe`（os error 32）                 | 另一个终端里的 `sandbox-agent` 正在运行，占用入口脚本                                                           | 关闭那个会话后重试；急着跑可加 `uv run --no-sync ...`                                                                                                             |
-| 容器数量莫名变多                                                                          | 服务被强杀，没走优雅关闭                                                                                  | `uv run sandbox-agent-web --cleanup` 回收带 `sandbox-agent=runtime` 标签的容器                                                                             |
+| 容器数量莫名变多                                                                          | 服务被强杀，没走优雅关闭                                                                                  | 先 `sandbox-agent-web --cleanup`（预演，只列不删），确认后加 `--yes`；只回收死实例的容器（ADR-029） |
 | `pip install` 失败 / 想加库                                                            | 镜像设置了 `PIP_NO_INDEX=1`                                                                        | 改 Dockerfile 重建；不要在运行期装包                                                                                                                           |
 | `402 insufficient balance`                                                        | 模型账户余额不足                                                                                      | 换 key 或换网关                                                                                                                                         |
 | 图表被拒：`series[0].data：单系列最多 500 点`                                                 | spec 超限                                                                                       | 按 `run_python` 回显里的建议先聚合，或改用 matplotlib 出 PNG                                                                                                      |
@@ -608,7 +608,7 @@ skills/ai-to-echarts/
 4. 脚本用 `runpy.run_path(..., run_name='skill_main')` 执行并显式调用 `main()`，
    所以 `if __name__ == "__main__":` 不会触发——入口必须是可调用的函数。
 
-加了技能后跑一次 `/api/health` 之外的自检：`uv run pytest tests/test_skills.py -q`
+加了技能后跑一次 `/api/health/detail` 之外的自检：`uv run pytest tests/test_skills.py -q`
 （会校验 name 与目录名一致、description 非空）。改完技能要重启会话才能刷新系统提示里的索引。
 
 ### 11.2 把技能挂给 WorkBuddy（本机开发用）
@@ -651,8 +651,8 @@ python scripts/sync_workbuddy_skill.py --check    # 只报告差异（返回码 
 
 ## 12. 已知限制
 
-- **单进程单池**：池是进程内资源，`uvicorn --workers > 1` 会让容量乘上进程数；横向扩展需要会话粘性路由与共享会话存储。
-- **登录默认关闭**：`SANDBOX_AGENT_AUTH_ENABLED=1` 才有账号体系与会话隔离（ADR-024）；关闭时 `/api/sessions/{id}/...` 只校验 id 是否存在，session_id 可枚举，上线前必须加登录与归属校验。开启后也没有登录限速与单次令牌吊销，公网部署需在反代层补。
+- **单进程单池**：池是进程内资源，`uvicorn --workers > 1` 会让容量乘上进程数；横向扩展需要会话粘性路由与共享会话存储。容器标签里的实例 id 与 `workspace/.instances/` 心跳同理，只覆盖本机、单进程语义（ADR-029）。
+- **登录默认关闭**：`SANDBOX_AGENT_AUTH_ENABLED=1` 才有账号体系与会话隔离（ADR-024）；关闭时 `/api/sessions/{id}/...` 只校验 id 是否存在，session_id 可枚举，上线前必须加登录与归属校验。开启后有按“用户名 + 客户端 IP”的失败退避与每账号会话/轮次配额，但都是**进程内**计数：多副本各限各的，公网部署仍建议在反代层做全局限速；令牌不支持单次吊销（ADR-024/ADR-029）。
 - **宿主 `data/` 不按租户隔离**：上传件按"文件名 + 哈希"去重后混放在共享目录，API 不暴露读取入口，但同机其他进程可读。多租户部署应改为 `data/<user_id>/` 或对象存储 + 签名 URL。
 - **容器副本是临时的**：租约到期、watchdog 回收或外部删除后，容器里的文件会消失；下次使用会自动重租并从宿主 `data/` 重放已上传文件。若宿主副本也被清理，输入框会标记"已丢失"并提示重新上传（ADR-025）。
 - **容器可写层**：默认一次性容器规避了这一点；若开启 `POOL_REUSE_CONTAINERS=1`，`/tmp` 与 venv 等位置只能靠重启 + 清理，无法证明绝对干净。
@@ -670,8 +670,9 @@ python scripts/sync_workbuddy_skill.py --check    # 只报告差异（返回码 
 uv run sandbox-agent-web            # 生产：FastAPI 同时托管 API 与 web/dist
 cd web && npm run dev               # 开发：Vite 5173，/api 代理到 8000
 
-# 进程被强杀（而非 Ctrl+C）时，沙箱容器会残留；用这个回收
-uv run sandbox-agent-web --cleanup
+# 进程被强杀（而非 Ctrl+C）时，沙箱容器会残留；先预演再删
+uv run sandbox-agent-web --cleanup        # 只打印会删哪些（按实例心跳判定，不动别的实例）
+uv run sandbox-agent-web --cleanup --yes  # 真正回收死实例残留
 ```
 
 ### 13.1 功能与实现
@@ -687,13 +688,14 @@ uv run sandbox-agent-web --cleanup
 | 流式输出  | `streaming=True`：答案逐 token 追加；工具参数以"生成代码"块边生成边显示（实测首个代码片段比首个答案 token 早 2.7s）        |
 | 产物    | `GET /artifacts/{name}` 直接服务本机文件，前端内联预览图片 + 下载                                      |
 | 关闭标签页 | 只断开 SSE：会话与历史留在磁盘上，容器租约交给池的空闲回收                                          |
-| 登录    | 可选（`AUTH_ENABLED=1`）：pbkdf2 加盐密码 + HMAC 签名 cookie，自助注册；会话按 `owner` 隔离，访问别人的会话 404（ADR-024） |
+| 登录    | 可选（`AUTH_ENABLED=1`）：pbkdf2 加盐密码 + HMAC 签名 cookie，自助注册；会话按 `owner` 隔离，访问别人的会话 404（ADR-024）；每账号会话/同时轮次有配额（默认 8 / 2），登录失败 5 次后 429 + `Retry-After`（ADR-029） |
 
 接口一览：
 
 | 方法     | 路径                                    | 说明              |
 | ------ | ------------------------------------- | --------------- |
-| GET    | `/api/health`                         | 模型、密钥、会话数（免登录）       |
+| GET    | `/api/health`                         | 存活探针：只回 `{"status":"ok"}`（免登录） |
+| GET    | `/api/health/detail`                  | 模型、密钥、会话/池/轮次指标（登录开启时需 cookie） |
 | POST   | `/api/auth/register`                  | 注册（`auth_allow_registration=1` 时开放） |
 | POST   | `/api/auth/login`                     | 登录：`Set-Cookie`（HttpOnly + SameSite=Lax） |
 | POST   | `/api/auth/logout`                    | 登出（幂等）             |

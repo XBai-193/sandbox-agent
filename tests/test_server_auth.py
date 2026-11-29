@@ -238,3 +238,48 @@ def test_sse_stream_still_works_behind_middleware(auth_settings: Settings) -> No
     assert names[-1] == "done"
     final = next(data for name, data in events if name == "message")
     assert final["content"] == "直接回答"
+
+
+# --------------------------------------------------------------------------- health 分层 / 登录退避（ADR-029）
+def test_health_detail_requires_login(settings: Settings) -> None:
+    marked = settings.model_copy(update={"auth_enabled": True})
+    client = TestClient(create_app(marked))
+    # 探针端点始终公开；细节未登录不可见
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/health/detail").status_code == 401
+
+    _signup(client)
+    payload = client.get("/api/health/detail").json()
+    assert payload["status"] == "ok"
+    assert payload["max_sessions_per_user"] == marked.max_sessions_per_user
+    assert payload["running_turns"] == 0
+
+
+def test_login_backoff_after_repeated_failures(settings: Settings) -> None:
+    throttled = settings.model_copy(
+        update={"auth_enabled": True, "login_max_failures": 3, "login_window_s": 60}
+    )
+    client = TestClient(create_app(throttled))
+    registered = client.post(
+        "/api/auth/register", json={"username": "alice", "password": "password123"}
+    )
+    assert registered.status_code == 200
+
+    for _ in range(3):
+        failed = client.post(
+            "/api/auth/login", json={"username": "alice", "password": "wrong-pass"}
+        )
+        assert failed.status_code == 401
+
+    blocked = client.post(
+        "/api/auth/login", json={"username": "alice", "password": "password123"}
+    )
+    assert blocked.status_code == 429
+    assert int(blocked.headers["Retry-After"]) >= 1
+    assert "登录失败次数过多" in blocked.json()["detail"]
+
+    # 退避键是 用户名+客户端IP，别的账号不会被连坐
+    other = client.post(
+        "/api/auth/login", json={"username": "bob", "password": "password123"}
+    )
+    assert other.status_code == 401

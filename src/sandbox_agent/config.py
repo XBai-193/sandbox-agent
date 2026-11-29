@@ -264,6 +264,24 @@ class Settings(BaseSettings):
         le=1000,
         description="Web 模式注册的会话数上限；池化后会话不占容器，满则返回 429",
     )
+    max_sessions_per_user: int = Field(
+        default=8,
+        ge=1,
+        le=1000,
+        description=(
+            "登录模式下每个用户的会话数上限（防一个人开 100 个会话把池占满）；"
+            "登录关闭时是单用户，只用 max_sessions"
+        ),
+    )
+    max_turns_per_user: int = Field(
+        default=2,
+        ge=1,
+        le=64,
+        description=(
+            "登录模式下每个用户同时进行的轮次上限；超出返回 429。"
+            "轮次会占容器，这条是“单用户放大器”的第二道闸"
+        ),
+    )
 
     # ---------- 登录（Web，ADR-024）----------
     auth_enabled: bool = Field(
@@ -293,6 +311,21 @@ class Settings(BaseSettings):
     auth_cookie_secure: bool = Field(
         default=False,
         description="cookie 是否带 Secure 标记；走 HTTPS 反代时置 1（本地 http 下置 1 会让登录失效）",
+    )
+    login_max_failures: int = Field(
+        default=5,
+        ge=1,
+        le=100,
+        description=(
+            "登录失败多少次后开始退避（按 用户名+客户端 IP 计数，进程内滑动窗口）。"
+            "退避期间返回 429 + Retry-After，成功登录会清零"
+        ),
+    )
+    login_window_s: int = Field(
+        default=300,
+        ge=10,
+        le=86400,
+        description="登录失败计数窗口与退避时长（秒）",
     )
 
     # ---------- 路径 ----------

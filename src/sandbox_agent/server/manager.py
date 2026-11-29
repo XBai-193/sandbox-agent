@@ -61,6 +61,8 @@ class SessionManager:
     ) -> None:
         self._settings = settings
         self._max = settings.max_sessions
+        self._max_per_user = settings.max_sessions_per_user
+        self._max_turns_per_user = settings.max_turns_per_user
         self._store = store_ or make_history_store(settings)
         self._checkpointer = checkpointer
         self._tracer_factory = tracer_factory
@@ -69,6 +71,9 @@ class SessionManager:
             lambda session: build_agent(session, checkpointer=checkpointer)
         )
         self._sessions: dict[str, WebSession] = {}
+        # 每用户同时进行的轮次数（只对登录模式有意义；owner 为空时不计）
+        self._turns: dict[str, int] = {}
+        self._turns_lock = threading.Lock()
         self._lock = threading.Lock()
         self._pool = pool
         self._shutdown = threading.Event()
@@ -119,6 +124,14 @@ class SessionManager:
                 raise SessionCapacityError(
                     f"会话数已达上限 {self._max}，请关闭不用的标签页后再试"
                 )
+            if owner is not None:
+                owned = sum(1 for item in self._sessions.values() if item.owner == owner)
+                if owned >= self._max_per_user:
+                    session.close()
+                    raise SessionCapacityError(
+                        f"同一账号的会话数已达上限 {self._max_per_user}，"
+                        f"请先关闭不用的标签页（单账号配额）"
+                    )
             self._sessions[web_session.id] = web_session
         logger.info(
             "会话 %s 已登记（%.3fs，容器将在首次提问/上传时租借，当前 %d/%d）",
@@ -259,11 +272,44 @@ class SessionManager:
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
+        with self._turns_lock:
+            self._turns.clear()
         for web_session in sessions:
             with suppress(Exception):  # 退出阶段尽力而为
                 web_session.session.close()
         with suppress(Exception):  # 存储关闭放在会话都关掉之后（见 ADR-023 的关闭顺序）
             self._store.close()
+
+    # ------------------------------------------------------------------ 轮次配额
+    def try_begin_turn(self, owner: str | None) -> bool:
+        """登记一次进行中的轮次；超每用户上限返回 False（调用方回 429）。
+
+        ``owner`` 为空表示登录关闭的单用户模式，不计配额。
+        """
+        if owner is None:
+            return True
+        with self._turns_lock:
+            current = self._turns.get(owner, 0)
+            if current >= self._max_turns_per_user:
+                return False
+            self._turns[owner] = current + 1
+            return True
+
+    def end_turn(self, owner: str | None) -> None:
+        if owner is None:
+            return
+        with self._turns_lock:
+            current = self._turns.get(owner, 0)
+            if current <= 1:
+                self._turns.pop(owner, None)
+            else:
+                self._turns[owner] = current - 1
+
+    def running_turns(self, owner: str | None = None) -> int:
+        with self._turns_lock:
+            if owner is None:
+                return sum(self._turns.values())
+            return self._turns.get(owner, 0)
 
     # ------------------------------------------------------------------ 租约回收
     def release_oldest_lease(self) -> bool:

@@ -173,11 +173,20 @@ class Lease:
 class LeasePool:
     """把上游容器池包成"按会话租借"的接口。"""
 
-    def __init__(self, settings: Settings, *, pool: Any | None = None, client: Any | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        pool: Any | None = None,
+        client: Any | None = None,
+        instance_id: str | None = None,
+    ) -> None:
         self._settings = settings
         self._pool = pool
         self._client = client
-        self._instance_id = uuid.uuid4().hex[:12]
+        # 实例 id 由 Web 进程传入（与心跳登记同一个），CLI/测试不传时自己生成；
+        # 容器标签用它做"幽灵容器"对账的归属键（ADR-029）
+        self._instance_id = instance_id or uuid.uuid4().hex[:12]
         self._lock = threading.Lock()
         self._create_lock = threading.Lock()
         self._live: dict[str, Lease] = {}
@@ -376,7 +385,7 @@ class LeasePool:
         # 默认一次性使用：可写层里可能有任何东西（venv、site-packages、/etc…），
         # 逐个清理永远清不干净，只有销毁才能保证下一个会话拿到"从镜像长出来"的容器。
         if discard or lease.dead or not self._settings.pool_reuse_containers:
-            self._destroy(lease)
+            self._destroy(lease, dirty=discard or lease.dead)
             return
         pool = self._pool
         if pool is None or self._closed:
@@ -407,14 +416,18 @@ class LeasePool:
         with self._lock:
             return not lease.dead and self._live.get(lease.token) is lease
 
-    def _destroy(self, lease: Lease) -> None:
+    def _destroy(self, lease: Lease, *, dirty: bool = False) -> None:
+        """销毁容器；``dirty=True`` 才是"脏租约"（执行中断/容器不可信）。"""
         pool = self._pool
         if pool is None:
             return
         try:
             with pool._lock:
                 pool._destroy_container(lease.pooled)
-            logger.warning("容器 %s 已销毁（脏租约）", lease.short_id)
+            if dirty:
+                logger.warning("容器 %s 已销毁（脏租约）", lease.short_id)
+            else:
+                logger.debug("容器 %s 已销毁（一次性租约）", lease.short_id)
         except NotFound:
             # 容器已被 watchdog / 外部 docker rm 删掉：这不是错误，别再打整段 traceback
             logger.info("容器 %s 已不存在，无需销毁", lease.short_id)

@@ -23,6 +23,7 @@ import re
 import secrets
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -248,3 +249,52 @@ def make_user_store(settings: Settings, pool: Any | None = None) -> FileUserStor
     if settings.pg_enabled:
         return PgUserStore(settings, pool=pool)
     return FileUserStore(settings.workspace_dir)
+
+
+class LoginThrottle:
+    """登录失败退避：进程内滑动窗口，按 用户名|客户端IP 计数。
+
+    只防在线字典攻击，不做账号锁定（锁定会被用来 DoS 别人）。多副本部署时
+    每个副本各记一份，真正的全局限速要放到网关（README 已声明单进程）。
+    """
+
+    def __init__(
+        self,
+        *,
+        max_failures: int = 5,
+        window_s: float = 300.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._max_failures = max(1, max_failures)
+        self._window_s = max(1.0, window_s)
+        self._clock = clock
+        self._failures: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def retry_after(self, key: str) -> float | None:
+        """还要等多少秒才能再试；窗口内失败次数不足则返回 None。"""
+        with self._lock:
+            stamps = self._prune(key)
+            if len(stamps) < self._max_failures:
+                return None
+            return max(1.0, stamps[0] + self._window_s - self._clock())
+
+    def record_failure(self, key: str) -> None:
+        with self._lock:
+            stamps = self._prune(key)
+            stamps.append(self._clock())
+            self._failures[key] = stamps
+
+    def reset(self, key: str) -> None:
+        with self._lock:
+            self._failures.pop(key, None)
+
+    def _prune(self, key: str) -> list[float]:
+        """返回窗口内的失败时刻（并顺手把过期条目清掉）。"""
+        now = self._clock()
+        stamps = [stamp for stamp in self._failures.get(key, []) if now - stamp < self._window_s]
+        if stamps:
+            self._failures[key] = stamps
+        else:
+            self._failures.pop(key, None)
+        return stamps

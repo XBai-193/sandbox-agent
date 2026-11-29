@@ -1075,3 +1075,73 @@ test_container_has_cpu_swap_and_tmpfs_limits`（真实容器 inspect `HostConfig
 128MB；`fsize`=(256MB,256MB)、`nofile`=(1024,1024)；600MB 单文件写 work 报 `EFBIG`；
 512m 容器里分配 1GB 的内核被 OOM 杀掉、另一会话正常执行。整套 `-m "not pg"` = 489 passed /
 12 skipped；`-m sandbox` 全绿。
+
+---
+
+## ADR-029 运维边界收口：health 分层、实例心跳对账、每用户配额与登录退避
+
+**背景**：P0 里剩下的三条都是"服务能跑但运维面/多用户面不可信"（差距分析 §3.3/§3.4/§3.5）：
+
+- `/api/health` 免登录且返回模型名、上游 base_url、`has_key`、会话数与池状态——任何能访问端口
+  的人都能读到部署细节；而它本来只是给探针用的。
+- `sandbox-agent-web --cleanup` 对**全机**所有带 `sandbox-agent=runtime` 标签的容器执行
+  `remove(force=True)`：同机开第二个实例（或另一个端口）时，它会删掉别人正在服务的池容器。
+  启动时发现残留也只打一行 warning，没有对账闭环——进程被 `kill -9` 后容器永远留在那里。
+- 登录模式只按"全局会话数"限流：一个账号开满 100 个会话就能占满池；同一账号并发刷轮次可以
+  同时吃掉多个容器；登录失败没有退避，在线字典攻击零成本。
+
+**决策**：
+
+1. `/api/health` 只回 `{"status": "ok"}`；完整状态挪到 `/api/health/detail`（不在
+   `PUBLIC_PATHS` 里，登录开启时 middleware 会要求 cookie；登录关闭时与原来一样公开）。
+2. 新增 `server/instances.py`：`InstanceRegistry` 在 `workspace/.instances/<id>.json` 写心跳
+   （30s 一次，含 pid/port/started_at/updated_at），`live_ids()` 把"心跳超过 90s"或
+   "POSIX 上 pid 已不存在"的实例判死；`reconcile_containers()` 按容器标签
+   `sandbox-agent.instance` 分档：活实例保留、死实例回收、无标签且创建超过 1h 才回收。
+3. `--cleanup` 默认**预演**（只打印会删什么），加 `--yes` 才真正删；服务正常启动时先
+   对账一次，之后每 5 分钟对账一次，退出时删心跳文件。
+4. 登录退避：`LoginThrottle` 按 `用户名|客户端IP` 记滑动窗口失败，达到
+   `login_max_failures`（默认 5）后返回 429 + `Retry-After`，成功登录清零。只认 TCP 对端
+   地址，不信 `X-Forwarded-For`（否则伪造头就绕过）；反代的全局限速交给网关。
+5. 每用户配额：`max_sessions_per_user`（默认 8）在 `SessionManager.create()` 的锁内校验；
+   `max_turns_per_user`（默认 2）由 `try_begin_turn()`/`end_turn()` 计数，`POST .../messages`
+   拿不到配额直接 429。`owner is None`（登录关闭的单用户模式）两条配额都不生效。
+6. `finally` 里把 `end_turn` 与放锁放进内层 `finally`：历史落盘（`persist`）抛异常也必须
+   释放配额与会话锁，否则该会话从此 409。
+
+**代价**：
+
+- 配额是**进程内计数**：多副本部署时每个副本各限各的，真正的全局配额要放网关或共享存储；
+  本项目的既定部署形态是单进程（README §12），可以接受。
+- 心跳文件写在 `workspace/.instances/`：workspace 目录成为"实例发现"的一部分，容器/进程
+  迁移时需要一起带走；读心跳失败（权限/磁盘）时对账保守跳过，不误删。
+- Windows 上无法用 `os.kill(pid, 0)` 探活（会真的终止进程），死实例判定完全依赖心跳时效：
+  进程崩溃后最多 90s 才被认为已死——对账本来就允许这个滞后。
+- `--cleanup` 语义变了（默认 dry-run）：老脚本里 `sandbox-agent-web --cleanup` 现在只打印；
+  需要真删的调用方要加 `--yes`。这是有意的破坏性变更，避免误删别人的容器。
+- health/detail 未登录不可见：把 `/api/health/detail` 接进监控时，探针需要带上登录 cookie
+  或改看 `/api/health`（单机部署可保持登录关闭，则 detail 公开）。
+- **升级顺序有要求**：旧版本实例没有心跳文件，新版本进程启动时的首次对账会把旧实例
+  的池容器判成"死实例残留"删掉（旧实例会在下一次请求时自愈重建，但正在跑的那一轮会失败）。
+  升级时先停旧进程再起新进程；同机多实例应同时升级，别新旧混跑。
+
+**否决**：
+
+- health 直接删掉而不是分层：前端/排障/`errors.py` 的提示都引用它，删掉后现场信息不足；
+  分层保留信息又守住公开面。
+- 用 `docker ps --filter name=` 前缀对账（规范附录 A 的写法）：本项目容器用 label 而非
+  名字前缀，按 label + 实例心跳更精确，且能区分"同机另一个实例还在用的容器"。
+- 全局限速改用内存 token bucket 放在 middleware：会把健康检查/静态资源也算进去，
+  且与"登录失败"语义无关；按登录失败计退避更精准。
+- 每用户配额放到会话存储（PG 计数）：单机文件模式没有 PG，两套实现成本高；配额本是
+  内存态，重启清零可接受。
+
+**验证**：`tests/test_instances.py`（心跳写入/刷新/删除、过期与死 pid 过滤、对账分档、
+dry-run、NotFound 视为成功、Docker 失败不抛）；`tests/test_sessions_quota.py`（每用户会话
+上限、全局上限优先、轮次配额与 owner=None、close_all 清计数）；`tests/test_server_api.py::
+test_health_is_minimal`/`test_health_detail_reports_runtime`；`tests/test_server_pool.py`
+（health/detail 的池指标）；`tests/test_server_auth.py::test_health_detail_requires_login`、
+`test_login_backoff_after_repeated_failures`。手工验收（2026-11-29，真实 Docker）：写 `workspace/.instances/*.json` 心跳 + 给容器挂
+`sandbox-agent.instance` 标签，`--cleanup` 预演报"保留活实例 21、删 0"且容器数不变；
+`--cleanup --yes` 只删 32 个死实例残留（含历史 ghost），活实例容器与 8000 端口 dev server
+的池容器均保留。第 6 次登录失败 429 + `Retry-After` 由单测覆盖。
