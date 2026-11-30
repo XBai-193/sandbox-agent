@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import logging
 import os
 import re
@@ -34,6 +35,7 @@ from docker.errors import DockerException
 from llm_sandbox import InteractiveSandboxSession
 from llm_sandbox.exceptions import ContainerError, SandboxError, SandboxTimeoutError
 
+from .. import audit
 from ..charts import ChartMeta, ChartSpecError, load_chart
 from ..config import Settings
 from ..ingest import StagedFile
@@ -56,6 +58,38 @@ EXIT_OK = 0
 EXIT_TIMEOUT = 124
 EXIT_SANDBOX_DOWN = 125
 EXIT_BLOCKED = 126
+
+# 执行结果的单一状态枚举（规范 §8）。工具回显、trace、审计共用这一条判定，
+# 不各自发明映射表：模型看到"资源不足"和运维看到 resource_limit 必须是同一件事。
+STATUS_SUCCESS = "success"
+STATUS_ERROR = "error"
+STATUS_TIMEOUT = "timeout"
+STATUS_RESOURCE_LIMIT = "resource_limit"
+
+# 用户代码撞上容器资源上限时，Python 侧报错文本的长相（exit_code 未必能区分：
+# MemoryError 是异常、OOM kill 是 137、磁盘满/文件过大是 OSError 的 errno 文案）。
+_RESOURCE_LIMIT_MARKERS = (
+    "MemoryError",
+    "Killed",
+    "Out of memory",
+    "No space left on device",
+    "File too large",
+    "Read-only file system",
+    "Too many open files",
+)
+
+
+def _file_digest(path: Path) -> str:
+    """产物的内容摘要（sha256 前 16 位）；文件缺失返回空串，不让审计因为产物丢了失败。"""
+    try:
+        hasher = hashlib.sha256()
+        with path.open("rb") as handle:
+            while chunk := handle.read(1 << 20):
+                hasher.update(chunk)
+        return hasher.hexdigest()[:16]
+    except OSError:
+        return ""
+
 
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".svg"}
@@ -111,6 +145,14 @@ class Artifact:
     def kind(self) -> str:
         return artifact_kind(self.name)
 
+    @property
+    def digest(self) -> str:
+        return _file_digest(self.local_path)
+
+    def as_output(self) -> dict[str, Any]:
+        """规范 §8 的 outputs 条目：名字、字节数、内容摘要。"""
+        return {"name": self.name, "size": self.size_bytes, "digest": self.digest}
+
 
 @dataclass(slots=True)
 class SyncReport:
@@ -142,6 +184,54 @@ class ExecResult:
     @property
     def ok(self) -> bool:
         return self.exit_code == EXIT_OK
+
+    @property
+    def status(self) -> str:
+        """规范 §8 的四值状态；超时优先于一切，其次成功，再判断是否为资源上限。"""
+        if self.timed_out:
+            return STATUS_TIMEOUT
+        if self.exit_code == EXIT_OK:
+            return STATUS_SUCCESS
+        if self.exit_code == 137 or any(marker in self.stderr for marker in _RESOURCE_LIMIT_MARKERS):
+            return STATUS_RESOURCE_LIMIT
+        return STATUS_ERROR
+
+    @property
+    def duration_s(self) -> float:
+        return round(self.duration_ms / 1000.0, 3)
+
+    @property
+    def error(self) -> str | None:
+        """失败时的错误摘要（最后一行 stderr，截断）；成功或纯超时为 None。"""
+        if self.status in (STATUS_SUCCESS,):
+            return None
+        text = (self.stderr or "").strip()
+        if not text:
+            return None
+        return text.splitlines()[-1][:300]
+
+    @property
+    def outputs(self) -> list[dict[str, Any]]:
+        return [artifact.as_output() for artifact in self.artifacts]
+
+    def as_record(self, *, include_output: bool = False, max_chars: int = 4000) -> dict[str, Any]:
+        """规范 §8 的单一结果结构。
+
+        stdout/stderr 正文默认不放进结构记录：模型面由 ``render_result`` 的文本协议
+        承载、复现面由 trace 的 payload 承载，再复制一份只会让审计日志翻倍。
+        需要全量的调用方显式传 ``include_output=True``。
+        """
+        record: dict[str, Any] = {
+            "status": self.status,
+            "exit_code": self.exit_code,
+            "duration_s": self.duration_s,
+            "outputs": self.outputs,
+            "error": self.error,
+        }
+        if include_output:
+            record["stdout"] = self.stdout[:max_chars]
+            record["stderr"] = self.stderr[:max_chars]
+        return record
 
 
 @dataclass(frozen=True, slots=True)
@@ -671,7 +761,7 @@ class SandboxRuntime:
                     purpose=purpose,
                     rules=[f.rule for f in scan.findings if f.severity == "block"],
                 )
-                return ExecResult(
+                result = ExecResult(
                     exec_id=exec_id,
                     exit_code=EXIT_BLOCKED,
                     stdout="",
@@ -680,19 +770,23 @@ class SandboxRuntime:
                     blocked=True,
                     findings=scan.findings,
                 )
+                self._audit_exec(result, purpose)
+                return result
 
             try:
                 self._require_session()
             except SandboxUnavailable:
                 recovered = self._recover()
                 if not recovered:
-                    return ExecResult(
+                    result = ExecResult(
                         exec_id=exec_id,
                         exit_code=EXIT_SANDBOX_DOWN,
                         stdout="",
                         stderr="沙箱当前不可用，且自动重建失败。请检查 Docker 是否运行、镜像是否存在。",
                         duration_ms=0,
                     )
+                    self._audit_exec(result, purpose)
+                    return result
 
             # 注入耗时不计入 cell_timeout：它是内核初始化，不是用户代码
             self._ensure_emit()
@@ -734,7 +828,9 @@ class SandboxRuntime:
                     "exec_timeout",
                     exec_id=exec_id,
                     purpose=purpose,
+                    status=STATUS_TIMEOUT,
                     duration_ms=duration,
+                    duration_s=round(duration / 1000.0, 3),
                     recovered=recovered,
                     kernel_reset=kernel_reset,
                 )
@@ -747,7 +843,7 @@ class SandboxRuntime:
                     )
                 stderr_lines.append(f"原始异常：{exc}")
                 stderr_lines.append("建议：先对数据采样（如 df.head(1000)）或用 groupby 聚合，避免全量逐行循环。")
-                return ExecResult(
+                result = ExecResult(
                     exec_id=exec_id,
                     exit_code=EXIT_TIMEOUT,
                     stdout="",
@@ -759,6 +855,8 @@ class SandboxRuntime:
                     if kernel_reset
                     else ("超时后内核可能残留未完成状态，必要时用更小的数据集重试。" if healthy else None),
                 )
+                self._audit_exec(result, purpose)
+                return result
 
             except (SandboxError, ContainerError, DockerException) as exc:
                 duration = int((time.perf_counter() - started) * 1000)
@@ -772,7 +870,7 @@ class SandboxRuntime:
                     error=type(exc).__name__,
                     recovered=recovered,
                 )
-                return ExecResult(
+                result = ExecResult(
                     exec_id=exec_id,
                     exit_code=EXIT_SANDBOX_DOWN,
                     stdout="",
@@ -783,6 +881,8 @@ class SandboxRuntime:
                     if recovered
                     else "容器重建失败，请检查 Docker 状态。",
                 )
+                self._audit_exec(result, purpose)
+                return result
 
     def _ensure_emit(self) -> None:
         """把 emit() 注入内核，每个内核一次。
@@ -890,8 +990,6 @@ class SandboxRuntime:
             return False
 
     def _log_exec(self, result: ExecResult, code: str, purpose: str) -> None:
-        import hashlib
-
         # 控制台一行摘要：排查时先看这里，细节再翻 trace.jsonl
         logger.info(
             "执行 #%d %s · %d ms · %d 字符%s%s",
@@ -905,16 +1003,21 @@ class SandboxRuntime:
         fields: dict[str, Any] = {
             "exec_id": result.exec_id,
             "purpose": purpose,
+            "status": result.status,
             "exit_code": result.exit_code,
             "duration_ms": result.duration_ms,
+            "duration_s": result.duration_s,
             "code_sha": hashlib.sha256(code.encode("utf-8")).hexdigest()[:16],
             "code_chars": len(code),
             "stdout_chars": len(result.stdout),
             "stderr_chars": len(result.stderr),
+            "outputs": result.outputs,
             "artifacts": [a.name for a in result.artifacts],
             "emits": [key for key, _ in result.emits],
             "warnings": [f.rule for f in result.findings],
         }
+        if result.error:
+            fields["error"] = result.error
         # 代码正文与 stdout 是"事后能复现"的唯一依据；哈希只能证明同一份代码，证明不了它算了什么。
         # 开关默认开，因为关掉之后轨迹就退化成计数器，评估与复核都无从谈起。
         if self._settings.trace_payload:
@@ -925,6 +1028,21 @@ class SandboxRuntime:
             fields["stdout_tail"] = stdout_text
             fields["stdout_truncated"] = stdout_cut
         self._tracer.event("exec", **fields)
+        self._audit_exec(result, purpose)
+
+    def _audit_exec(self, result: ExecResult, purpose: str) -> None:
+        """执行类审计：只记状态与计量，不记代码与输出正文（正文在 trace 里）。"""
+        audit.audit_event(
+            "executed",
+            session_id=self._session_id,
+            exec_id=result.exec_id,
+            status=result.status,
+            exit_code=result.exit_code,
+            duration_s=result.duration_s,
+            outputs=[a.name for a in result.artifacts],
+            purpose=purpose[:120],
+            recovered=result.recovered,
+        )
 
     # ------------------------------------------------------------------ 产物
     def _sync_artifacts(self) -> SyncReport:

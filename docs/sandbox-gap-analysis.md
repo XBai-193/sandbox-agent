@@ -12,7 +12,7 @@
 
 ## 1. 结论摘要
 
-**一句话**：P0、P1 与 P2-1(b) 的改造（非 root、资源五维、配额/health/cleanup、指标、超时收割、对账审计、宿主目录分桶、只读根 + exec 流式传输）都已落地并验收（ADR-027～ADR-033）；剩余缺口集中在 **P2-2 seccomp/AppArmor、P2-3 执行结果结构/审计事件体系、P2-4 多进程容量**。
+**一句话**：P0、P1 与 P2-1(b)/P2-3 的改造（非 root、资源五维、配额/health/cleanup、指标、超时收割、对账审计、宿主目录分桶、只读根 + exec 流式传输、单一结果结构与审计事件）都已落地并验收（ADR-027～ADR-034）；剩余缺口集中在 **P2-2 seccomp/AppArmor、P2-4 多进程容量**。
 
 ### 1.1 五条 P0
 
@@ -24,7 +24,7 @@
 | P0-4 | `/api/health` 未鉴权却暴露模型/密钥/负载 | `server/auth.py:44-52` 把它列进 `PUBLIC_PATHS`；`server/app.py:364-374` 回 `model/base_url/has_key/sessions/pool` | 公开面只留 `{status}`，详情挪到需登录的 `/api/health/detail`（§3.4） |
 | P0-5 | `--cleanup` 无差别强删**全机**沙箱容器 | `server/app.py:757-771` 只按 `label=sandbox-agent=runtime` 全量 `remove(force=True)`；`pool.py:73` 明明打了 instance 标签却没用 | 活跃实例心跳 + 只删死实例容器 + 默认 dry-run（§3.5） |
 
-> **状态（2026-11-29）**：P0-1 已实施并验收（ADR-027，`b96c1d1`），P0-2 已实施并验收（ADR-028，`f5d6d3f`），P0-3 / P0-4 / P0-5 已实施并验收（ADR-029，`0384b4a`）；P1-1 / P1-5 已实施（ADR-030，见 §3.6 / §3.10）；P1-2 / P1-3 已实施并验收（ADR-031，见 §3.7 / §3.8）；P1-4 已实施并验收（ADR-032，见 §3.9）。
+> **状态（2026-11-29）**：P0-1 已实施并验收（ADR-027，`b96c1d1`），P0-2 已实施并验收（ADR-028，`f5d6d3f`），P0-3 / P0-4 / P0-5 已实施并验收（ADR-029，`0384b4a`）；P1-1 / P1-5 已实施（ADR-030，见 §3.6 / §3.10）；P1-2 / P1-3 已实施并验收（ADR-031，见 §3.7 / §3.8）；P1-4 已实施并验收（ADR-032，见 §3.9）；P2-1(b) 已实施并验收（ADR-033，见 §3.12）；P2-3 已实施并验收（ADR-034，见 §3.14）。
 
 **如果只做一件事**（M1 之前的口径；2026-11-29 已完成）：做 P0-1。因为它直接推翻了 `README.md:13` 安全表里"非 root 镜像"的承诺，而规范 §5.4 把"非 root"列为 MUST；其余 P0 都是"能力缺失"，P0-1 是"承诺与实现不符"。
 
@@ -39,13 +39,13 @@
 | 回收对账 | MUST 周期回收 + 幽灵对账 | 实例心跳 + 启动/5 分钟对账 + 对账审计与累计指标 + `--cleanup` 按实例过滤（ADR-029/ADR-031） | 达标 |
 | 多用户 | 身份链 + 宿主目录按 user_id 分桶 + 归属校验 | 身份链 + 会话归属 404；宿主目录按 `owner_key` 分桶（`data/<owner_key>/`、`workspace/<owner_key>/<sid>/`），旧平铺可读并可 `--migrate-owners` 迁移（ADR-032） | 达标 |
 | 容量 | 全局闸 + 每用户配额 + 指标 | 池大小即全局闸；每账号会话/轮次配额（ADR-029）；`/api/metrics` 输出队列/回收/失败计数（ADR-030） | 达标 |
-| 可观测 | 结构化日志 + 审计事件 + 指标 | 结构化日志与指标已补（ADR-030）；对账有累计指标与审计日志（ADR-031）；执行/文件读取的审计事件仍未成体系 | **部分达标** |
+| 可观测 | 结构化日志 + 审计事件 + 指标 | 结构化日志与指标已补（ADR-030/031）；六类审计事件统一走 `audit.py` 的 JSON 行（ADR-034），与 trace 互补 | 达标 |
 
 ---
 
 ## 2. 对照表
 
-> 60 条逐项判定：**达标 36 / 部分达标 17 / 缺失 4 / 不适用 3**（2026-11-29 随 M1–M6 落地更新）。详述见 §3，达标明细见 §5。
+> 60 条逐项判定：**达标 39 / 部分达标 15 / 缺失 3 / 不适用 3**（2026-11-29 随 M1–M6 落地更新）。详述见 §3，达标明细见 §5。
 
 ### A. 架构原则（规范 §3）
 
@@ -128,8 +128,8 @@
 | # | 条款 | 要求 | 本项目现状 | 判定 |
 |---|------|------|-----------|------|
 | 52 | 结构化 logger 禁 print | MUST | 服务进程日志统一走 `logger`；`print` 只在 CLI（`--cleanup` 的 `report.summary()` 输出、`server/history/backfill.py` 迁移脚本）与容器内注入代码（`kernel.py:39`），不在 HTTP 请求路径 | 达标 |
-| 53 | 审计事件 | 创建/销毁/执行/文件读取/对账 | 执行有 trace（`_log_exec`）；创建/销毁/文件读取无独立审计类别 | 部分达标 |
-| 54 | 指标集 | active_sessions/waiting/containers/reaped/ghosts | `stats()` 有前五个的即时值（`pool.py:397-427`），无端点、无累计/对账指标 | **缺失** |
+| 53 | 审计事件 | 创建/销毁/执行/文件读取/对账 | `src/sandbox_agent/audit.py` 六类 `session.created|opened|destroyed|executed|file_read|reconciled`，JSON 行落 `sandbox_agent.audit` logger（ADR-034） | 达标 |
+| 54 | 指标集 | active_sessions/waiting/containers/reaped/ghosts | `/api/metrics` 覆盖 sessions、waiting、containers（total/in_use/idle）、reaped、destroy_failed、ghosts_reclaimed{kind}（ADR-030/031）；直方图见 #55 | 达标 |
 | 55 | 时长分布/闸门拒绝率 | 直方图类指标 | 无 | **缺失** |
 
 ### G. REST 契约（规范 §8）
@@ -137,7 +137,7 @@
 | # | 条款 | 要求 | 本项目现状 | 判定 |
 |---|------|------|-----------|------|
 | 56 | 资源化 REST 契约 | `/v1/sessions` 等 | 本项目是 Web BFF（`/api/sessions/{id}/messages` SSE），语义对齐但路径/形态不同 | 部分达标 |
-| 57 | 单一执行结果结构 | status/exit_code/stdout/stderr/duration/outputs | 工具回显是结构化文本，无统一 `status` 枚举与调色板 | 部分达标 |
+| 57 | 单一执行结果结构 | status/exit_code/stdout/stderr/duration/outputs | `ExecResult.status/duration_s/outputs/as_record()`（ADR-034）：status 四值、outputs 带 `size` + sha256 前 16；工具回显头与 trace `exec` 事件共用同一判定 | 达标 |
 | 58 | DELETE 幂等 | 404 视为成功 | 重复删除回 404 错误（`app.py:483`） | 部分达标 |
 | 59 | 载荷上限 32MB 级 | 413 提前拒 | 单文件 50MB 有上限（`app.py:515-547`）；无 `Content-Length` 预检、上传并发无上限 | 部分达标 |
 | 60 | 区分用户代码超时 vs 排队超时 | 200+status=timeout vs 429 | 前者走退出码/工具文本，后者变 SSE 错误文本（见 #27） | 部分达标 |
@@ -352,8 +352,21 @@
 
 ### 3.14 P2-3 执行结果结构与审计事件
 
+> **状态（2026-11-30）**：已实施并验收（ADR-034）。`ExecResult` 增加 `status`
+> （`success|error|timeout|resource_limit`）、`duration_s`、`outputs`（`name` + `size` +
+> `sha256` 前 16 位）与 `as_record()`；工具回显头与 trace `exec`/`exec_timeout`/`exec_error`
+> 事件共用同一状态判定；新增 `src/sandbox_agent/audit.py`，把
+> `session.created|opened|destroyed|executed|file_read|reconciled` 六类事件写成
+> `sandbox_agent.audit` logger 的 JSON 行。单测 `tests/test_exec_result_status.py`、
+> `tests/test_audit_events.py`；真机探针：`status=success`、`duration_s=0.289`、
+> `outputs=[{name:report.csv,size:8,digest:...}]`，审计行同时落 `session.created`/
+> `executed`/`session.destroyed`。`-m "not pg"` 556 passed / `-m sandbox` 16 passed。
+
 - **条款**：§8 单一结果类型、§9 审计事件。
-- **改法**：工具层回显与 trace 统一加 `status`（`success|error|timeout|resource_limit`）、`duration_s`、`outputs: [{name,size,digest}]`（digest 可先用 size+sha256 前 16 位）；审计事件按 `session.created|destroyed|executed|file_read|reconciled` 分类写结构化日志（或 trace 里加 `event` 字段），不新增 REST 面。
+- **现状（实施前）**：`ExecResult` 只有 `ok`；状态映射只在 `render_result` 的中文文本里、trace 只有 `exit_code/duration_ms`；创建/销毁/文件读取没有独立审计类别。
+- **改法**：见上。审计只记"动作 + 计量"（状态、耗时、产物名、回收计数），代码与 stdout 正文仍只在 trace payload 里（两套日志重复放大没有意义）；不新增 REST 面。
+- **代价**：`status` 是启发式（OOM kill=137 与 `MemoryError/ENOSPC/EFBIG/EROFS/EMFILE` 文案标记），"未知异常"归为 `error`；审计行与业务日志同一文件，靠 `"audit":` 字段区分。
+- **验证**：`tests/test_exec_result_status.py`（四态映射、digest、`as_record` 裁剪、回显头）、`tests/test_audit_events.py`（JSON 形状、action 白名单、创建/销毁/文件读/执行四类调用点）。
 
 ### 3.15 P2-4 多进程部署的容量与对账
 
@@ -377,7 +390,7 @@
 | M3 | P0-4 / P0-3 / P0-5（**已实施并验收**） | 无（互不依赖，可并行） | `app.py`、`auth.py`、`manager.py`、`config.py`、新增 `server/instances.py` | ✅ 单测 `test_instances.py`/`test_sessions_quota.py` + health/detail 与登录退避用例；A/B 实例手工验证见 §7 #8（2026-11-29） |
 | M4 | P1-1 / P1-5（**已实施**） | M3 的配额字段 | `pool.py`、`app.py`、`manager.py`、新增 `server/metrics.py` | ✅ 格式/指标/计数单测（`test_server_metrics.py`、`test_pool_unit.py`）+ `/api/metrics` 鉴权用例（2026-11-29） |
 | M5 | P1-2 / P1-3（**已实施并验收**） | M3 的实例登记 | `kernel.py`、`runtime.py`、`server/instances.py`、`server/metrics.py`、`server/app.py` | ✅ `-m sandbox` 15 passed / 2 skipped + 真机：对账回收死实例容器并记累计计数、超时后进程树无残留且变量保留、卡死内核硬复位后可用（2026-11-29） |
-| M6 | P1-4 宿主目录分桶（**已实施并验收**）/ P2-1(b) 只读根 + exec 流式（**已实施并验收**）/ P2-3 | M3 | `paths.py`、`session.py`、`server/{store,app,file_store,migrate}.py`、`scripts/gc_data.py`；`sandbox/{transfer,kernel,runtime,pool}.py`、`config.py` | ✅ `test_owner_paths.py` + 535 passed / 15 sandbox；✅ `test_read_only_rootfs_with_exec_transfer` + 538 passed / 16 sandbox（2026-11-29，ADR-033） |
+| M6 | P1-4 宿主目录分桶（**已实施并验收**）/ P2-1(b) 只读根 + exec 流式（**已实施并验收**）/ P2-3 单一结果结构 + 审计事件（**已实施并验收**） | M3 | `paths.py`、`session.py`、`server/{store,app,file_store,migrate}.py`、`scripts/gc_data.py`；`sandbox/{transfer,kernel,runtime,pool}.py`、`config.py` | ✅ `test_owner_paths.py` + 535 passed / 15 sandbox；✅ `test_read_only_rootfs_with_exec_transfer` + 538 passed / 16 sandbox（2026-11-29，ADR-033）；✅ `test_exec_result_status.py` / `test_audit_events.py` + 556 passed / 16 sandbox（2026-11-30，ADR-034） |
 
 - **M1 必须单独一个 PR**：切用户会同时改动上传、技能同步、内核启动三条链路，混在别的改造里出问题无法二分。
 - 每个 PR 都按 `AGENTS.md` 的验证清单跑：`ruff check .`、默认 474 个用例、涉及沙箱层补 `-m sandbox`、涉及技能 `tests/test_skills.py`。
@@ -386,7 +399,7 @@
 
 ---
 
-## 5. 已达标项（36 条，即 §2 中判为"达标"的行）
+## 5. 已达标项（39 条，即 §2 中判为"达标"的行）
 
 - **隔离骨架**：`network_mode=none`（`config.py:115`、`pool.py:75`）、`cap_drop: ALL`（`pool.py:78`）、`no-new-privileges`（`pool.py:80`）、`init=True`（`pool.py:85`）、无宿主挂载、`pids_limit=256`（`pool.py:77`）。
 - **执行身份与资源五维**：容器内 `user: sandbox`（uid 1000，ADR-027）、`nano_cpus`/`memswap_limit`/`pids_limit`、`/sandbox/{data,work,out}` 三个 tmpfs（含 `mode=1777`）与 `ulimits` fsize/nofile（ADR-028）。
@@ -401,6 +414,7 @@
 - **超时三段式与对账审计（ADR-031）**：超时先发 dash 兼容的 `kill -INT`（上游 `-SIGINT` 在 dash 下静默失败，且我们给 runner 正文加了恢复 SIGINT 默认处理的前导），再用 `/proc` 扫 runner 后代 TERM→KILL；中断后探活 3s 仍无响应才 `reset_kernel()` 硬复位内核（不 restart 容器，变量仅在硬复位这一极端场景丢失）。对账结果累加为 `/api/metrics` 的 `sandbox_reconcile_rounds_total`、`sandbox_ghosts_reclaimed_total{kind="dead_instance"|"unlabeled"}`、`sandbox_reconcile_failed_total`，并写「启动/周期对账审计」日志。
 - **只读根与 exec 流式传输（ADR-033）**：容器根 `read_only: True`，可写处收敛为 tmpfs 白名单（含 `state/skills/.interactive/.cache/.sandbox-pip-cache/home`）；上传/产物/内核命令通道全部走 `sandbox/transfer.py` 的 exec stdin/stdout，归档 API 不再参与；产物 `.part` + `os.replace` 原子落盘。
 - **宿主目录按用户分桶（ADR-032）**：`paths.py` 统一算桶，`workspace/<owner_key>/<sid>/` 与 `data/<owner_key>/<file>` 隔离多用户；旧平铺可读、`--migrate-owners` 幂等迁移；上传临时目录也进桶；`gc_data.py` 双布局遍历。
+- **单一结果结构与审计事件（ADR-034）**：`ExecResult.status`（`success|error|timeout|resource_limit`）/`duration_s`/`outputs`（含 sha256 前 16）成为工具回显与 trace 的单一来源；`audit.py` 把 `session.created|opened|destroyed|executed|file_read|reconciled` 写成 JSON 行（`sandbox_agent.audit` logger），与 trace 互补而不重复正文。
 - **静态审查定位正确**：`policy.py` 明确 advisory、语法错误放行、ADR-004 声明"不是安全边界"，与规范 §5.5 一致。
 - **日志**：服务进程日志统一走 `logger`（`--log-file`/`--log-level`）；`print` 只出现在两处非请求路径的 CLI/注入代码——`--cleanup` 的终端输出（`app.py:795-798`）、emit bootstrap 的容器内代码（`kernel.py:39`），另有 `server/history/backfill.py` 的迁移脚本输出。
 
@@ -442,4 +456,4 @@
 - **版本固定**：判定基于 `llm-sandbox==0.3.46`（`pyproject.toml` 已锁）。升级上游时，`docker.py:383-384` 的 `user` 覆盖行为、`interactive.py:308-317` 的 runner 写入方式、`core/mixins.py:210-265` 的 tar 过滤都可能变——**升级必须重跑 §7 第 1、2、7 项**。
 - **行号会漂移**：证据以"文件 + 函数名/常量名"为准，行号是本次快照；用 `rg 'def runtime_configs' src/` 之类定位后再读。
 - **复跑**：`uv run ruff check .` → `uv run pytest -q -m "not sandbox and not pg"` → `uv run pytest -q -m sandbox`（需镜像 `sandbox-agent-runtime:py313`）。
-- **计数口径**：§2 的 60 条判定（2026-11-29 随 M1–M6 更新 = 达标 36 / 部分达标 17 / 缺失 4 / 不适用 3；"待实测"不是现状判定，只在 §7 列。
+- **计数口径**：§2 的 60 条判定（2026-11-29 随 M1–M6 更新 = 达标 39 / 部分达标 15 / 缺失 3 / 不适用 3；"待实测"不是现状判定，只在 §7 列。

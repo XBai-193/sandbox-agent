@@ -59,7 +59,16 @@ def render_result(result: ExecResult, max_chars: int) -> str:
         125: "沙箱不可用",
         126: "被安全策略拦截",
     }.get(result.exit_code, f"失败(exit={result.exit_code})")
-    header = f"[执行 #{result.exec_id}] {status} · {result.duration_ms} ms · exit={result.exit_code}"
+    # status 与 duration_s 是规范 §8 的结构化字段，文本协议里也带上：
+    # 模型据此决定"重试/换写法"，评估脚本据此不用再解析中文。
+    # getattr 兜底：测试与外部调用可能只构造 ExecResult 的子集。
+    duration_s = getattr(result, "duration_s", result.duration_ms / 1000.0)
+    status_name = getattr(result, "status", "")
+    header = (
+        f"[执行 #{result.exec_id}] {status} · {duration_s:.1f}s"
+        f" · exit={result.exit_code}"
+        + (f" · status={status_name}" if status_name else "")
+    )
 
     parts: list[str] = [header]
 

@@ -18,6 +18,7 @@ from typing import Any
 
 from langchain_core.messages import BaseMessage
 
+from . import audit
 from .config import Settings
 from .ingest import StagedFile, safe_name, stage_file
 from .paths import data_root, session_dir_for
@@ -103,6 +104,14 @@ class Session:
             image=settings.image,
             pooled=pool is not None,
             restored=bool(session_id),
+        )
+        audit.audit_event(
+            "session.created",
+            session_id=sid,
+            owner=owner,
+            restored=bool(session_id),
+            pooled=pool is not None,
+            workspace=str(directory),
         )
         return session
 
@@ -258,9 +267,18 @@ class Session:
         if self._closed:  # 幂等：管理器淘汰与进程退出可能都会调一次
             return
         self._closed = True
+        stats = self.runtime.stats
         self.runtime.close()
         self.tracer.event("session_end", **self.runtime.stats)
         self.tracer.close()
+        audit.audit_event(
+            "session.destroyed",
+            session_id=self.session_id,
+            owner=self.owner,
+            executions=stats.get("executions"),
+            recoveries=stats.get("recoveries"),
+            uploads=len(self.uploads),
+        )
 
     def __enter__(self) -> Session:
         return self

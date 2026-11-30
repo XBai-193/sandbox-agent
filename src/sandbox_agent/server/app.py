@@ -26,6 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from langchain_core.callbacks import BaseCallbackHandler
 from pydantic import BaseModel, Field
 
+from ..audit import audit_event
 from ..config import Settings, load_settings
 from ..ingest import ALLOWED_SUFFIXES, UploadRejected, safe_name
 from ..logging_setup import setup_logging
@@ -965,7 +966,7 @@ def main() -> None:
         if registry is not None:
 
             def _record(report: CleanupReport, origin: str) -> None:
-                """把对账结果计入指标并留审计日志（ADR-031）。"""
+                """把对账结果计入指标并留审计日志（ADR-029/031/034）。"""
                 reconcile_state.record(report)
                 if report.removed or report.failed:
                     logger.info(
@@ -975,6 +976,16 @@ def main() -> None:
                         report.removed_dead,
                         report.removed_unlabeled,
                         report.failed,
+                    )
+                    audit_event(
+                        "reconciled",
+                        origin=origin,
+                        total=report.total,
+                        kept_live=report.kept_live,
+                        removed_dead=report.removed_dead,
+                        removed_unlabeled=report.removed_unlabeled,
+                        failed=report.failed,
+                        dry_run=report.dry_run,
                     )
 
             def _reconcile_once() -> None:

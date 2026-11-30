@@ -1421,3 +1421,70 @@ stdin 流、分块写 `cat > path` 可以 0.27s 写 5MB；`exec_start` 非 socke
   `write_file`/`read_file` 语义；`test_upload_does_not_touch_host_permissions` 固化"不再 chmod
   宿主文件"。
 - 全量：`-m "not pg"` 538 passed / 12 skipped；`-m sandbox` 16 passed / 2 skipped；ruff 全绿。
+
+---
+
+## ADR-034 单一执行结果结构与审计事件：让状态与动作可以机器检索
+
+### 背景
+
+规范 §8 要求运行时只返回一种结果结构（`status/exit_code/stdout/stderr/duration_s/outputs/error`），
+§9 要求审计事件按类别可检索。改造前：`ExecResult` 只有 `ok` 属性；"成功/超时/被拦"的映射只在
+`render_result` 生成的中文文本里（模型与人都读文本，但评估脚本与看板没法定量）；trace 的 `exec`
+事件有 `exit_code` 与 `duration_ms`，却没有统一枚举，也没有产物摘要。审计方面，创建/销毁/文件
+读取都散落在 trace 事件里，运维要在每个会话目录里翻 `trace.jsonl` 才能回答"昨天谁读了哪些上传
+文件"，而会话目录会被清理。
+
+### 决策
+
+1. `ExecResult` 增加 `status` 属性，四值：`success` / `error` / `timeout` / `resource_limit`。
+   优先级：`timed_out` → timeout；`exit_code == 0` → success；`exit_code == 137` 或 stderr 命中
+   资源类标记（`MemoryError`、`Killed`、`Out of memory`、`No space left on device`、
+   `File too large`、`Read-only file system`、`Too many open files`）→ resource_limit；其余 error。
+2. 增加 `duration_s`、`outputs`（`name` + `size` + sha256 前 16 位）与 `as_record()`；
+   `stdout/stderr` 正文默认不进结构记录（模型面由工具文本协议承载、复现面由 trace payload
+   承载），需要全量的调用方显式 `include_output=True`。
+3. trace 的 `exec` 事件与 `exec_timeout`/`exec_error` 事件补 `status`/`duration_s`/`outputs`/
+   `error`；工具回显头统一为 `[执行 #id] {中文状态} · {duration_s}s · exit=N · status={枚举}`。
+4. 新增 `src/sandbox_agent/audit.py`：`audit_event(action, **fields)` 把 JSON 行写到独立
+   logger `sandbox_agent.audit`，`ts` 用 UTC；action 白名单固定六类
+   `session.created|session.opened|session.destroyed|executed|file_read|reconciled`，拼错直接
+   `ValueError`（下游按 action 统计，改名等于丢历史）。
+5. 调用点：`Session.create`/`close`、`SessionManager.open_existing`、`SandboxRuntime` 的所有
+   执行返回路径（成功/超时/沙箱异常/被静态审查拦截/沙箱不可用）、`inspect_data_file`
+   （`file_read`，带文件名/字节数/预览类型）、`app.py` 的启动与周期对账（`reconciled`）。
+6. 审计与 trace 分工：trace 面向"复现这一轮到底跑了什么"（含代码与 stdout 片段，存会话目录）；
+   审计面向"谁在什么时候做了什么、量是多少"（存服务日志，随日志轮转）。两侧都不复制正文。
+
+### 代价
+
+- `status` 是启发式的：`resource_limit` 依赖错误文案标记，未来 Python/pandas 改文案时要补标记；
+  "未知异常"一律 `error`，不会为了更细而发明第五个状态（规范只定义四值）。
+- 审计与业务日志同文件，靠 `"audit":` 字段区分；需要独立落盘（合规场景）时外部加 handler，
+  不改代码。审计失败只告警、不阻断主流程（审计日志写不了不能拖垮用户这一轮）。
+- `_audit_exec` 在每次执行多一次 JSON 序列化与日志写入，量级微秒，可忽略。
+- 会话销毁的审计在 `tracer.close()` 之后发，原因：审计走 logger，不依赖 trace 目录仍存在。
+
+### 否决
+
+- **把审计写进 trace 而不新开 logger**：trace 按会话目录存、会被清理，回答不了跨会话的
+  "谁读了什么"；而且审计要在会话结束之后仍然可见。
+- **新增 REST 审计查询接口**：规范明确"不新增 REST 面"，现阶段的消费者是日志与 `/api/metrics`；
+  真要做查询应连同持久化一起设计（PG 后端已有地方放）。
+- **把 stdout/stderr 全量塞进 `as_record()`**：trace 已存过长片段，审计再存一份会让日志体积
+  翻倍且带敏感数据；结构化记录只保留状态与计量。
+- **给 `status` 加更多值（如 `blocked`）**：规范四值足矣；被静态审查拦截属于 `error`，
+  `blocked` 标记仍保留在 `ExecResult` 上供工具文本与测试使用。
+
+### 验证
+
+- `tests/test_exec_result_status.py`（12 例）：四态映射（含 137、MemoryError、ENOSPC、普通异常、
+  blocked）、`duration_s`、产物 digest（存在/缺失）、`as_record` 默认不带正文、回显头带
+  `status=`。
+- `tests/test_audit_events.py`（6 例）：JSON 单行形状、未知 action 抛错、六类白名单、会话
+  创建/销毁、`inspect_data_file` 的 `file_read`、`_audit_exec` 的 `executed` 字段。
+- 真机探针（`probe_p23.py`）：一次真实执行 → `status=success`、`duration_s=0.289`、
+  `outputs=[{name:report.csv,size:8,digest:492d5ea496056f1a}]`；同一轮日志出现
+  `session.created` / `executed` / `reconciled` / `session.destroyed` 四条审计 JSON。
+- 全量：`ruff check --no-cache src tests` 全绿；`-m "not pg"` 556 passed / 12 skipped
+  （较上轮 +18）；`-m sandbox` 16 passed / 2 skipped。

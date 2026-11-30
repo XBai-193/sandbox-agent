@@ -230,6 +230,7 @@ def fake_session(settings: Any, directory: Path, **overrides: Any) -> SimpleName
 
     fields: dict[str, Any] = {
         "settings": settings,
+        "session_id": "sid",
         "directory": directory,
         "tracer": Tracer(directory / "trace.jsonl", "sid"),
         "runtime": SimpleNamespace(stats={"executions": 0}),

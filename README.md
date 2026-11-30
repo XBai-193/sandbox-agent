@@ -745,6 +745,14 @@ uv run sandbox-agent-web --cleanup --yes  # 真正回收死实例残留
 「启动/周期对账审计：…（累计回收 死实例 N / 无标签 N，失败 N）」日志。计数是进程内的，重启清零；
 `/api/metrics` 与 `/api/health/detail` 同级暴露，**公网部署要由反代限制访问**。
 
+审计事件（ADR-034）：除会话目录里的 `trace.jsonl` 外，服务日志还有一行一条的 JSON 审计记录，
+`audit` 字段取 `session.created|session.opened|session.destroyed|executed|file_read|reconciled`，
+带 `session_id`/`owner`/执行状态/耗时/产物名/回收计数。它走独立 logger `sandbox_agent.audit`，
+`grep '"audit":' <logfile>` 就能抽出来；审计只记动作与计量，代码正文与 stdout 仍在 trace 里，
+两套日志不重复放大。执行结果在工具回显头与 trace `exec` 事件里统一带
+`status`（`success|error|timeout|resource_limit`）与 `duration_s`，产物带 `size` 与
+`sha256` 前 16 位摘要，评估脚本不必再解析中文状态词。
+
 ### 13.2 为什么这样设计
 
 - **SSE 而不是 WebSocket**：这里只有服务端单向推送，SSE 走普通 HTTP、穿透代理、断线可重连，运维成本最低。

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Annotated
 import pandas as pd
 from langchain_core.tools import tool
 
+from ..audit import audit_event
 from ..ingest import ALLOWED_SUFFIXES, safe_name
 from ..sandbox.runtime import SandboxUnavailable
 from ..text import truncate
@@ -226,6 +227,14 @@ def build_file_tools(session: Session):
                 "建议改用 run_python 读取：先 pd.read_excel(..., sheet_name=None) 看结构。"
             )
 
+        audit_event(
+            "file_read",
+            session_id=session.session_id,
+            name=staged.name,
+            bytes=staged.size_bytes,
+            kind=suffix,
+            via="inspect_data_file",
+        )
         return f"文件：{staged.name} · {staged.size_human}\n{body}"
 
     return [list_data_files, inspect_data_file]

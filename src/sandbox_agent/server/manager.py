@@ -21,6 +21,7 @@ from typing import Any
 from langchain_core.messages import BaseMessage
 
 from ..agent import build_agent
+from ..audit import audit_event
 from ..config import Settings
 from ..paths import session_dir_for
 from ..sandbox.pool import LeasePool
@@ -239,6 +240,13 @@ class SessionManager:
             session_id,
             web_session.session.turn_seq,
             len(web_session.session.uploads),
+        )
+        audit_event(
+            "session.opened",
+            session_id=session_id,
+            owner=row.owner,
+            turns=web_session.session.turn_seq,
+            uploads=len(web_session.session.uploads),
         )
         return web_session
 
