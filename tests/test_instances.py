@@ -238,3 +238,21 @@ def test_reconcile_state_is_safe_under_concurrency() -> None:
     snapshot = state.snapshot()
     assert snapshot["rounds_total"] == 800
     assert snapshot["ghosts_reclaimed_dead"] == 800
+
+
+class ConflictError(RuntimeError):
+    """仿 docker.errors.APIError：多 worker 同时删同一容器时返回 409。"""
+
+    status_code = 409
+
+
+def test_reconcile_treats_removal_conflict_as_success() -> None:
+    dead = _container("dead-2", "gone")
+
+    def conflict(force: bool = False) -> None:
+        raise ConflictError("removal of container dead-2 is already in progress")
+
+    dead.remove = conflict  # type: ignore[method-assign]
+    report = reconcile_containers(FakeClient([dead]), live_ids=set(), clock=lambda: NOW)
+    assert report.removed_dead == 1
+    assert report.failed == 0

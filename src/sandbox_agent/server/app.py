@@ -10,11 +10,12 @@ import argparse
 import ast
 import json
 import logging
+import os
 import queue
 import shutil
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
@@ -260,6 +261,7 @@ def create_app(
     backend: Any | None = None,
     instance_id: str | None = None,
     reconcile_state: ReconcileState | None = None,
+    shutdown_hooks: Sequence[Callable[[], None]] | None = None,
 ) -> FastAPI:
     """``agent_factory`` / ``pool`` / ``backend`` 用于测试注入；生产走默认实现。
 
@@ -323,6 +325,12 @@ def create_app(
             backend.close()
         if lease_pool is not None:
             lease_pool.close()
+        # 多 worker 部署时每个进程都要注销自己的心跳（ADR-035）；失败只记日志，不影响退出
+        for hook in shutdown_hooks or ():
+            try:
+                hook()
+            except Exception:  # noqa: BLE001
+                logger.warning("关停钩子执行失败", exc_info=True)
 
     app = FastAPI(
         title="sandbox-agent",
@@ -396,6 +404,7 @@ def create_app(
             "pool": manager.pool_stats(),
             "pool_counters": manager.pool_metrics(),
             "reconcile": reconcile_state.snapshot(),
+            "workers": settings.workers,
         }
 
     @app.get("/api/metrics")
@@ -409,6 +418,7 @@ def create_app(
             max_sessions_per_user=settings.max_sessions_per_user,
             turns=manager.running_turns(),
             reconcile=reconcile_state.snapshot(),
+            workers=settings.workers,
         )
         return Response(content=body, media_type=METRICS_CONTENT_TYPE)
 
@@ -859,10 +869,111 @@ def cleanup_containers(
     )
 
 
+def _record_reconcile(reconcile_state: ReconcileState, report: CleanupReport, origin: str) -> None:
+    """把对账结果计入指标并留审计日志（ADR-029/031/034）。"""
+    reconcile_state.record(report)
+    if report.removed or report.failed:
+        logger.info(
+            "%s对账审计：%s（累计回收 死实例 %d / 无标签 %d，失败 %d）",
+            origin,
+            report.summary(),
+            report.removed_dead,
+            report.removed_unlabeled,
+            report.failed,
+        )
+        audit_event(
+            "reconciled",
+            origin=origin,
+            total=report.total,
+            kept_live=report.kept_live,
+            removed_dead=report.removed_dead,
+            removed_unlabeled=report.removed_unlabeled,
+            failed=report.failed,
+            dry_run=report.dry_run,
+        )
+
+
+def _make_reconcile_once(
+    registry: InstanceRegistry, reconcile_state: ReconcileState
+) -> Callable[[], None]:
+    def _reconcile_once() -> None:
+        report = reconcile_containers(
+            _docker_client(), live_ids=registry.live_ids(), dry_run=False
+        )
+        _record_reconcile(reconcile_state, report, "周期")
+
+    return _reconcile_once
+
+
+def _build_registry(settings: Settings, port: int) -> InstanceRegistry | None:
+    """登记本进程实例并做一次启动对账；Docker 不可用则返回 None（ADR-029/035）。
+
+    每个 worker 进程各调一次：instance 标签、心跳文件、池容器都按进程区分，
+    对账时互相"看得见但不动手"——这就是多 worker 下不漏删、不误删的前提。
+    """
+    if not _docker_available():
+        logger.warning("Docker 不可用：跳过实例登记与幽灵容器对账")
+        return None
+    registry = InstanceRegistry(settings.workspace_dir, port=port)
+    try:
+        registry.register()
+    except OSError:
+        logger.warning("写实例心跳失败，本次跳过幽灵容器对账", exc_info=True)
+        return None
+    return registry
+
+
+def build_app() -> FastAPI:
+    """uvicorn ``--workers N`` 的工厂函数：每个 worker 进程各建一份 app/池/心跳。
+
+    多进程模式下 uvicorn 要求传 import string 而不是 app 对象，所以 CLI 参数
+    （端口、日志级别/文件）由 ``main()`` 写进环境变量带过来（ADR-035）。
+    """
+    settings = load_settings()
+    port = int(os.environ.get("SANDBOX_AGENT_RUNTIME_PORT", "8000"))
+    setup_logging(
+        os.environ.get("SANDBOX_AGENT_RUNTIME_LOG_LEVEL", "info"),
+        os.environ.get("SANDBOX_AGENT_RUNTIME_LOG_FILE") or None,
+    )
+    logger.info(
+        "worker 启动 pid=%d ｜ 每进程池 max=%d（总配额 %d / %d workers）",
+        os.getpid(),
+        max(1, -(-settings.pool_size // max(1, settings.workers))) if settings.pool_enabled else 0,
+        settings.pool_size,
+        settings.workers,
+    )
+    register = _build_registry(settings, port)
+    reconcile_state = ReconcileState()
+    hooks: list[Callable[[], None]] = []
+    if register is not None:
+        try:
+            startup_report = reconcile_containers(
+                _docker_client(), live_ids=register.live_ids(), dry_run=False
+            )
+            _record_reconcile(reconcile_state, startup_report, "启动")
+        except Exception:  # noqa: BLE001 - 对账失败不该拦住服务启动
+            logger.warning("启动对账失败", exc_info=True)
+        register.start(reconcile=_make_reconcile_once(register, reconcile_state))
+        hooks.append(register.unregister)
+    app = create_app(
+        settings,
+        instance_id=register.instance_id if register is not None else None,
+        reconcile_state=reconcile_state,
+        shutdown_hooks=hooks,
+    )
+    return app
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="sandbox-agent-web", description="sandbox-agent 的 Web 界面")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Web 进程数（默认读 SANDBOX_AGENT_WORKERS=1）；>1 时每进程池容量按 WORKERS 均分（ADR-035）",
+    )
     parser.add_argument(
         "--log-level",
         default="info",
@@ -893,6 +1004,10 @@ def main() -> None:
     args = parser.parse_args()
 
     settings = Settings()
+    if args.workers is not None:
+        settings = settings.model_copy(update={"workers": args.workers})
+    workers = max(1, settings.workers)
+    per_worker = max(1, -(-settings.pool_size // workers))
 
     if args.migrate_owners:
         report = migrate_flat_sessions(settings, dry_run=not args.yes)
@@ -921,9 +1036,11 @@ def main() -> None:
     logger.info("模型 %s @ %s", settings.model, settings.model_base_url or "默认端点")
     if settings.pool_enabled:
         logger.info(
-            "容器池 size=%d prewarm=%d 排队上限=%ds 空闲回收=%ds",
+            "容器池 size=%d prewarm=%d workers=%d（每进程 max=%d）排队上限=%ds 空闲回收=%ds",
             settings.pool_size,
             settings.pool_prewarm,
+            workers,
+            per_worker,
             settings.pool_acquire_timeout_s,
             settings.lease_idle_ttl_s,
         )
@@ -950,69 +1067,55 @@ def main() -> None:
             len(legacy_sessions),
         )
 
-    # 先建对账状态：main() 的启动对账与心跳线程都会往里记，/api/metrics 读它
+    # 先建对账状态：启动对账与心跳线程都会往里记，/api/metrics 读它
     reconcile_state = ReconcileState()
+
+    # 多 worker：uvicorn 要求 import string，参数经环境变量带给每个 worker（ADR-035）。
+    # 每个 worker 在 build_app() 里各建一份池 + 实例心跳；对账靠共享的 .instances 目录
+    # 互相识别，不会把别的 worker 的活容器当幽灵删掉。
+    import uvicorn
+
+    if workers > 1:
+        # worker 进程重新读 env 构造 Settings；不显式带上 WORKERS，每个 worker
+        # 会按默认 1 建池，总容量翻成 workers×POOL_SIZE（ADR-035）。
+        os.environ["SANDBOX_AGENT_WORKERS"] = str(workers)
+        os.environ["SANDBOX_AGENT_RUNTIME_PORT"] = str(args.port)
+        os.environ["SANDBOX_AGENT_RUNTIME_LOG_LEVEL"] = args.log_level
+        os.environ["SANDBOX_AGENT_RUNTIME_LOG_FILE"] = args.log_file
+        logger.info("以 %d 个 worker 启动（每进程池 max=%d）", workers, per_worker)
+        uvicorn.run(
+            "sandbox_agent.server.app:build_app",
+            factory=True,
+            host=args.host,
+            port=args.port,
+            workers=workers,
+            log_level=args.log_level,
+            log_config=None,
+            access_log=args.access_log,
+        )
+        return
 
     # 实例登记 + 幽灵容器对账：容器标签里的 instance 与 workspace/.instances 心跳
     # 必须同一个 id，否则对账分不清"我的残留"和"别人的活容器"（ADR-029）
-    registry: InstanceRegistry | None = None
-    if _docker_available():
-        registry = InstanceRegistry(settings.workspace_dir, port=args.port)
+    registry = _build_registry(settings, args.port)
+    hooks: list[Callable[[], None]] = []
+    if registry is not None:
         try:
-            registry.register()
-        except OSError:
-            logger.warning("写实例心跳失败，本次跳过幽灵容器对账", exc_info=True)
-            registry = None
-        if registry is not None:
-
-            def _record(report: CleanupReport, origin: str) -> None:
-                """把对账结果计入指标并留审计日志（ADR-029/031/034）。"""
-                reconcile_state.record(report)
-                if report.removed or report.failed:
-                    logger.info(
-                        "%s对账审计：%s（累计回收 死实例 %d / 无标签 %d，失败 %d）",
-                        origin,
-                        report.summary(),
-                        report.removed_dead,
-                        report.removed_unlabeled,
-                        report.failed,
-                    )
-                    audit_event(
-                        "reconciled",
-                        origin=origin,
-                        total=report.total,
-                        kept_live=report.kept_live,
-                        removed_dead=report.removed_dead,
-                        removed_unlabeled=report.removed_unlabeled,
-                        failed=report.failed,
-                        dry_run=report.dry_run,
-                    )
-
-            def _reconcile_once() -> None:
-                assert registry is not None
-                report = reconcile_containers(
-                    _docker_client(), live_ids=registry.live_ids(), dry_run=False
-                )
-                _record(report, "周期")
-
-            try:
-                report = reconcile_containers(
-                    _docker_client(), live_ids=registry.live_ids(), dry_run=False
-                )
-                _record(report, "启动")
-            except Exception:  # noqa: BLE001 - 对账失败不该拦住服务启动
-                logger.warning("启动对账失败", exc_info=True)
-            registry.start(reconcile=_reconcile_once)
-    else:
-        logger.warning("Docker 不可用：跳过实例登记与幽灵容器对账")
+            startup_report = reconcile_containers(
+                _docker_client(), live_ids=registry.live_ids(), dry_run=False
+            )
+            _record_reconcile(reconcile_state, startup_report, "启动")
+        except Exception:  # noqa: BLE001 - 对账失败不该拦住服务启动
+            logger.warning("启动对账失败", exc_info=True)
+        registry.start(reconcile=_make_reconcile_once(registry, reconcile_state))
+        hooks.append(registry.unregister)
 
     application = create_app(
         settings,
         instance_id=registry.instance_id if registry else None,
         reconcile_state=reconcile_state,
+        shutdown_hooks=hooks,
     )
-
-    import uvicorn
 
     try:
         uvicorn.run(

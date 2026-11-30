@@ -367,3 +367,26 @@ def test_destroy_failure_enters_retry_queue(settings: Settings) -> None:
         assert fake.destroyed == [lease.pooled]
     finally:
         pool.close()
+
+
+def test_worker_split_divides_pool_capacity(settings: Settings, fake_pool: FakePool) -> None:
+    """``--workers N`` 时每进程按 12/N 向上取整，总容量不翻倍（ADR-035）。"""
+    pool = _pool(settings, fake_pool, pool_size=12, pool_prewarm=2, workers=3)
+    try:
+        stats = pool.stats()
+        assert stats["workers"] == 3
+        assert stats["configured_max"] == 12
+        assert stats["max"] == 4
+        assert stats["prewarm"] == 2
+    finally:
+        pool.close()
+
+
+def test_worker_split_rounds_up_and_caps_prewarm(settings: Settings, fake_pool: FakePool) -> None:
+    pool = _pool(settings, fake_pool, pool_size=10, pool_prewarm=4, workers=4)
+    try:
+        stats = pool.stats()
+        assert stats["max"] == 3  # ceil(10 / 4)
+        assert stats["prewarm"] == 3  # min(4, 每进程上限)
+    finally:
+        pool.close()

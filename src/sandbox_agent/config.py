@@ -150,6 +150,15 @@ class Settings(BaseSettings):
     pool_size: int = Field(
         default=12, ge=1, le=64, description="池中最多几个容器，约等于同时可执行的轮次数"
     )
+    workers: int = Field(
+        default=1,
+        ge=1,
+        le=16,
+        description=(
+            "Web 进程数（--workers）。>1 时每进程的池容量按 WORKERS 均分，"
+            "总容量仍≈POOL_SIZE；实例心跳与对账由每个进程各自登记（ADR-035）"
+        ),
+    )
     pool_prewarm: int = Field(
         default=2, ge=0, le=64, description="启动时预热几个容器；开发机建议 0~2，生产可等于 pool_size"
     )

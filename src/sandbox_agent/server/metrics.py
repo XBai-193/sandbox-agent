@@ -58,6 +58,7 @@ def render_prometheus(
     max_sessions_per_user: int,
     turns: int,
     reconcile: dict[str, Any] | None = None,
+    workers: int = 1,
 ) -> str:
     """把会话/池状态渲染成 Prometheus 文本格式（末尾换行）。"""
     lines: list[str] = []
@@ -146,5 +147,13 @@ def render_prometheus(
         "最近一轮对账回收的容器数",
         "gauge",
         [({}, _number(reconcile.get("last_removed")))],
+    )
+    # 多 worker 部署（ADR-035）：每进程一份池，容量按 WORKERS 均分；
+    # 这个 gauge 让看板能确认"这个 Pod/进程组确实是 N 份，不是被配成了 1 份"。
+    lines += _metric(
+        "sandbox_workers",
+        "Web 进程数（每进程一份容器池）",
+        "gauge",
+        [({}, _number(workers))],
     )
     return "\n".join(lines) + "\n"

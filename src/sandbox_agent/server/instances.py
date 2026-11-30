@@ -206,6 +206,17 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _is_removal_conflict(exc: BaseException) -> bool:
+    """多 worker 同时回收同一个容器时，Docker 返回 409 Conflict。
+
+    该容器正被另一个进程删除，对本次回收而言与"已不存在"等价；不视为失败，
+    否则每个 worker 的启动对账都会把彼此记成失败（ADR-035）。
+    """
+    if getattr(exc, "status_code", None) == 409:
+        return True
+    return "already in progress" in str(exc).lower()
+
+
 def _created_epoch(container: Any) -> float | None:
     attrs = getattr(container, "attrs", None) or {}
     raw = attrs.get("Created")
@@ -265,8 +276,8 @@ def reconcile_containers(
             try:
                 container.remove(force=True)
             except Exception as exc:  # noqa: BLE001 - 单个失败不影响其余
-                if type(exc).__name__ == "NotFound":
-                    pass  # 已经不存在，等价于回收成功
+                if type(exc).__name__ == "NotFound" or _is_removal_conflict(exc):
+                    pass  # 已经不存在 / 别的 worker 正在删，等价于回收成功
                 else:
                     report.failed += 1
                     logger.warning(

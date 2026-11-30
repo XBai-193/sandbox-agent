@@ -1488,3 +1488,58 @@ stdin 流、分块写 `cat > path` 可以 0.27s 写 5MB；`exec_start` 非 socke
   `session.created` / `executed` / `reconciled` / `session.destroyed` 四条审计 JSON。
 - 全量：`ruff check --no-cache src tests` 全绿；`-m "not pg"` 556 passed / 12 skipped
   （较上轮 +18）；`-m sandbox` 16 passed / 2 skipped。
+
+---
+
+## ADR-035 多 worker 部署：池容量按进程均分、实例心跳逐进程登记
+
+**背景**
+
+容器池是进程内对象：`LeasePool` 自己持有一个 llm-sandbox pool manager。`uvicorn
+--workers N` 会 fork/ spawn 出 N 个独立进程，于是每个进程都按 `POOL_SIZE` 建池，
+实际容量变成 N×POOL_SIZE；更糟的是各 worker 的 `--cleanup`/对账只看得见自己的容器，
+互相把对方的活容器当"死实例残留"删掉。
+
+**决策**
+
+1. `Settings.workers` + CLI `--workers`：`>1` 时由 `main()` 用 uvicorn 的 factory
+   （`sandbox_agent.server.app:build_app`）拉起多进程，并把 `SANDBOX_AGENT_WORKERS`
+   写回 env —— worker 进程重新构造 `Settings` 时必须读到同一个数字，否则池容量
+   仍按 1 算（冒烟时踩过：日志 `workers=1，本进程 max=12`，总容量 24）。
+2. 每进程池容量 = `ceil(POOL_SIZE / workers)`（`_max_per_worker()`），prewarm 取
+   `min(prewarm, 每进程上限)`；`stats()` 里的 `max`/`prewarm` 是每进程值，另给
+   `workers` 与 `configured_max`，`/api/health/detail`、`/api/metrics`
+   （`sandbox_workers`、`sandbox_pool_max`）都能核对部署形态。
+3. 实例心跳与对账保持"每进程一份"：每个 worker 用同一个 `workspace/` 目录登记
+   `<instance_id>.json`，启动时各做一次对账，之后由各自的心跳线程每 5 分钟对账；
+   `live_ids()` 会把别的 worker 的心跳算进来，所以不会互删活容器。
+4. 回收幂等：多 worker 同时删同一个幽灵容器时 Docker 返回 409 Conflict
+   （"removal … is already in progress"），`reconcile_containers` 把它与 404 一样
+   视为回收成功，不记 `failed`（冒烟时两 worker 各记 1 个失败，就是这里）。
+5. 关停钩子：`create_app(shutdown_hooks=...)` 在 lifespan 退出时执行
+   `InstanceRegistry.unregister()`，正常 SIGTERM/CTRL_BREAK 下不留幽灵心跳。
+
+**代价**
+
+- 每进程一份池：预热容器总数 = `workers × prewarm`，内存换算要按进程数算。
+- 跨进程仍是进程内状态：登录退避、每用户会话/轮次配额都在各自进程里计数；
+  公网部署需要网关限速与会话粘性（或把计数搬 Redis，目前不做）。
+- `uvicorn --reload` 与多 worker 不兼容（uvicorn 自己的限制）。
+- Windows 上硬杀进程不会走 lifespan，心跳文件会残留；靠其他实例的 90s 过期判定
+  回收（`STALE_AFTER_S`），`--cleanup` 也能清。
+
+**否决**
+
+- 继续只在文档里锁死单进程：容量上限永远卡在 12 个并发轮次，且 `--workers`
+  是 uvicorn 的常规用法，靠"不要用"约束不可靠。
+- 跨进程共享一个池（Redis 编排容器）：改造面远超本次范围，且单机部署没有收益。
+- 外部 Redis 闸门做全局限速：登录/配额仍是进程内，加闸门不解决一致性问题。
+
+**验证**
+
+- `tests/test_server_workers.py`：容量均分（12/3 → max 4）、metrics gauge、关停钩子
+  真删心跳文件；`tests/test_pool_unit.py` 两条拆分用例。
+- 真机冒烟（port 8014，`--workers 2`，auth 关闭）：`/api/health/detail` 回
+  `workers=2`、`pool.max=6`、`configured_max=12`；`/api/metrics` 含
+  `sandbox_workers 2`、`sandbox_pool_max 6`；两个 worker 各自登记心跳，池里
+  各 2 个 idle 容器（合计 4 = 2×prewarm）。

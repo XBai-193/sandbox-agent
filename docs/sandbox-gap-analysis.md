@@ -12,7 +12,7 @@
 
 ## 1. 结论摘要
 
-**一句话**：P0、P1 与 P2-1(b)/P2-3 的改造（非 root、资源五维、配额/health/cleanup、指标、超时收割、对账审计、宿主目录分桶、只读根 + exec 流式传输、单一结果结构与审计事件）都已落地并验收（ADR-027～ADR-034）；剩余缺口集中在 **P2-2 seccomp/AppArmor、P2-4 多进程容量**。
+**一句话**：P0、P1 与 P2-1(b)/P2-3 的改造（非 root、资源五维、配额/health/cleanup、指标、超时收割、对账审计、宿主目录分桶、只读根 + exec 流式传输、单一结果结构与审计事件）都已落地并验收（ADR-027～ADR-035）；剩余缺口只有 **P2-2 seccomp/AppArmor**（Docker Desktop 环境只做评估，见 §3.13）。
 
 ### 1.1 五条 P0
 
@@ -24,7 +24,7 @@
 | P0-4 | `/api/health` 未鉴权却暴露模型/密钥/负载 | `server/auth.py:44-52` 把它列进 `PUBLIC_PATHS`；`server/app.py:364-374` 回 `model/base_url/has_key/sessions/pool` | 公开面只留 `{status}`，详情挪到需登录的 `/api/health/detail`（§3.4） |
 | P0-5 | `--cleanup` 无差别强删**全机**沙箱容器 | `server/app.py:757-771` 只按 `label=sandbox-agent=runtime` 全量 `remove(force=True)`；`pool.py:73` 明明打了 instance 标签却没用 | 活跃实例心跳 + 只删死实例容器 + 默认 dry-run（§3.5） |
 
-> **状态（2026-11-29）**：P0-1 已实施并验收（ADR-027，`b96c1d1`），P0-2 已实施并验收（ADR-028，`f5d6d3f`），P0-3 / P0-4 / P0-5 已实施并验收（ADR-029，`0384b4a`）；P1-1 / P1-5 已实施（ADR-030，见 §3.6 / §3.10）；P1-2 / P1-3 已实施并验收（ADR-031，见 §3.7 / §3.8）；P1-4 已实施并验收（ADR-032，见 §3.9）；P2-1(b) 已实施并验收（ADR-033，见 §3.12）；P2-3 已实施并验收（ADR-034，见 §3.14）。
+> **状态（2026-11-29）**：P0-1 已实施并验收（ADR-027，`b96c1d1`），P0-2 已实施并验收（ADR-028，`f5d6d3f`），P0-3 / P0-4 / P0-5 已实施并验收（ADR-029，`0384b4a`）；P1-1 / P1-5 已实施（ADR-030，见 §3.6 / §3.10）；P1-2 / P1-3 已实施并验收（ADR-031，见 §3.7 / §3.8）；P1-4 已实施并验收（ADR-032，见 §3.9）；P2-1(b) 已实施并验收（ADR-033，见 §3.12）；P2-3 已实施并验收（ADR-034，见 §3.14）；P2-4 多 worker 容量与对账已实施并验收（ADR-035，见 §3.15）。
 
 **如果只做一件事**（M1 之前的口径；2026-11-29 已完成）：做 P0-1。因为它直接推翻了 `README.md:13` 安全表里"非 root 镜像"的承诺，而规范 §5.4 把"非 root"列为 MUST；其余 P0 都是"能力缺失"，P0-1 是"承诺与实现不符"。
 
@@ -38,14 +38,14 @@
 | 生命周期 | 有状态但生命周期有界、一次性资产 | 池 + 租约 + 空闲回收 + 默认一次性（ADR-014） | 达标 |
 | 回收对账 | MUST 周期回收 + 幽灵对账 | 实例心跳 + 启动/5 分钟对账 + 对账审计与累计指标 + `--cleanup` 按实例过滤（ADR-029/ADR-031） | 达标 |
 | 多用户 | 身份链 + 宿主目录按 user_id 分桶 + 归属校验 | 身份链 + 会话归属 404；宿主目录按 `owner_key` 分桶（`data/<owner_key>/`、`workspace/<owner_key>/<sid>/`），旧平铺可读并可 `--migrate-owners` 迁移（ADR-032） | 达标 |
-| 容量 | 全局闸 + 每用户配额 + 指标 | 池大小即全局闸；每账号会话/轮次配额（ADR-029）；`/api/metrics` 输出队列/回收/失败计数（ADR-030） | 达标 |
+| 容量 | 全局闸 + 每用户配额 + 指标 | 池大小即全局闸；每账号会话/轮次配额（ADR-029）；`/api/metrics` 输出队列/回收/失败计数（ADR-030）；多 worker 时每进程池 = `ceil(POOL_SIZE/WORKERS)`，总容量不放大（ADR-035） | 达标 |
 | 可观测 | 结构化日志 + 审计事件 + 指标 | 结构化日志与指标已补（ADR-030/031）；六类审计事件统一走 `audit.py` 的 JSON 行（ADR-034），与 trace 互补 | 达标 |
 
 ---
 
 ## 2. 对照表
 
-> 60 条逐项判定：**达标 39 / 部分达标 15 / 缺失 3 / 不适用 3**（2026-11-29 随 M1–M6 落地更新）。详述见 §3，达标明细见 §5。
+> 60 条逐项判定：**达标 39 / 部分达标 15 / 缺失 3 / 不适用 3**（2026-11-30 复核）。详述见 §3，达标明细见 §5。
 
 ### A. 架构原则（规范 §3）
 
@@ -86,12 +86,12 @@
 |---|------|------|-----------|------|
 | 24 | 五维资源在 SessionConfig | 内存/CPU/pids/磁盘/时长 | 内存/CPU/pids/磁盘有硬上限、时长有 `cell_timeout_s`（ADR-028） | 达标 |
 | 25 | 资源参数单一来源 | 禁两处常量漂移 | `runtime_configs()` 一个函数，池（`pool.py:216`）与旧路径（`runtime.py:228-230,332`）共用 | 达标 |
-| 26 | 全局并发闸 | 覆盖"起容器"动作 | 池大小即闸，`acquire()` 轮询排队，超时抛 `LeaseTimeout`（`pool.py:259-291`） | 达标 |
+| 26 | 全局并发闸 | 覆盖"起容器"动作 | 池大小即闸，`acquire()` 轮询排队，超时抛 `LeaseTimeout`（`pool.py:259-291`）；多 worker 时每进程 `ceil(POOL_SIZE/WORKERS)`，总量不放大（ADR-035） | 达标 |
 | 27 | 闸门语义 | 超限排队，429 + `Retry-After` | 建会话超限有 429（`app.py:437,464`）；**池排队超时**在 SSE 里变成错误文本（`runner.py:637-646`），无 `Retry-After` | 部分达标 |
 | 28 | 每用户配额 | 每用户并发/会话上限 | `max_sessions_per_user`（默认 8）在 `create()` 锁内校验；`max_turns_per_user`（默认 2）由 `try_begin_turn`/`end_turn` 计数（ADR-029） | 达标 |
 | 29 | 回收指标 | 回收数/对账数可观测 | `reap_stale()`/看门狗/取用/销毁失败均有累计计数，经 `/api/metrics` 与 `/api/health/detail` 的 `pool_counters` 出口（ADR-030） | 达标 |
 | 30 | 复用 vs 一次性显式选型 | 必须显式 | ADR-014 显式选一次性，配置默认关复用 | 达标 |
-| 31 | docker client 单例 | 避免每请求新建 | `LeasePool` 进程内单例持有 client | 达标 |
+| 31 | docker client 单例 | 避免每请求新建 | 每进程一份 `LeasePool` 持有 client，请求之间不新建；多 worker 时每进程各一份（ADR-035） | 达标 |
 | 32 | 单容器放大器封顶 | 单容器资源上限 | 五维已有四项硬上限，10GB 写入被 tmpfs+`fsize` 拦下（ADR-028） | 达标 |
 | 33 | health 暴露核心指标 | 接 Prometheus | `/api/health` 只回存活；`/api/health/detail` 与 `/api/metrics`（Prometheus 文本）输出会话/池/累计计数器，均需登录（ADR-029/030） | 达标 |
 | 34 | 降级语义显式 | 不假装执行成功 | 失败即 `SandboxUnavailable` + 工具层错误回显；无"假成功"路径 | 达标 |
@@ -368,11 +368,22 @@
 - **代价**：`status` 是启发式（OOM kill=137 与 `MemoryError/ENOSPC/EFBIG/EROFS/EMFILE` 文案标记），"未知异常"归为 `error`；审计行与业务日志同一文件，靠 `"audit":` 字段区分。
 - **验证**：`tests/test_exec_result_status.py`（四态映射、digest、`as_record` 裁剪、回显头）、`tests/test_audit_events.py`（JSON 形状、action 白名单、创建/销毁/文件读/执行四类调用点）。
 
+> **状态（2026-11-30）**：已实施并验收（ADR-035）。`--workers N` 时每进程池 =
+> `ceil(POOL_SIZE / WORKERS)`，总容量不放大；每个 worker 各自登记 `workspace/.instances/`
+> 心跳、各自对账，`live_ids()` 会带上同机其他 worker，互不误删；多 worker 同时删同一
+> 容器的 409 Conflict 视为回收成功。真机冒烟（`--workers 2`）：
+> `/api/health/detail` → `workers=2`、`pool.max=6`、`configured_max=12`；
+> `/api/metrics` → `sandbox_workers 2`、`sandbox_pool_max 6`；两个 worker 各 2 个 idle 容器。
+> `-m "not pg"` 563 passed / `-m sandbox` 16 passed。相关用例：
+> `tests/test_server_workers.py`、`tests/test_pool_unit.py::test_worker_split_*`。
+
 ### 3.15 P2-4 多进程部署的容量与对账
 
-- **现状**：池是进程内单例，`--workers>1` 时容量按 worker 数翻倍，且各 worker 的 `_sweep_orphans` 看不到别的 worker 的容器（`README.md:618-631` 已列为已知限制）。
-- **改法**：文档锁死单进程（现状），或给容器标签加 worker/实例区分 + 实例登记共享（与 P0-5 同一套机制）。
-- **判定**：不作为 P0/P1，属于部署形态约束。
+- **条款**：§6.1 全局并发闸 + §6.4 会话复用/一次性必须显式选型；规范未直接写多进程，但要求容量可控、对账闭环。
+- **现状（实施前）**：池是进程内单例，`--workers>1` 时容量按 worker 数翻倍，且各 worker 的 `_sweep_orphans` 看不到别的 worker 的容器，互相把对方活容器当死实例删掉（`README.md` 曾列为已知限制）。
+- **改法**：`Settings.workers` + CLI `--workers`（`main()` 用 uvicorn factory `build_app`，并把 `SANDBOX_AGENT_WORKERS` 写回 env 供 worker 读）；池容量 `ceil(POOL_SIZE/WORKERS)`、prewarm 取 `min(PREWARM, 每进程上限)`；实例心跳与对账每进程一份但共享 `workspace/.instances/`；`reconcile_containers` 把 Docker 409 Conflict 与 404 一样视为成功；`create_app(shutdown_hooks=...)` 在 lifespan 退出时注销心跳。
+- **代价**：每进程一份池（预热容器数 = workers × prewarm，内存要按进程数算）；登录退避与每用户配额仍是进程内计数，横向扩展需要网关限速与会话粘性；`--reload` 与多 worker 不兼容；Windows 硬杀进程留心跳文件，靠 90s 过期回收。
+- **验证**：`tests/test_server_workers.py`（容量均分/指标 gauge/关停钩子真删心跳）、`tests/test_pool_unit.py` 两条 `test_worker_split_*`；真机双 worker 冒烟见上。
 
 ### 3.16 P2-5 依赖安装"不提供"要写清楚
 
@@ -390,7 +401,7 @@
 | M3 | P0-4 / P0-3 / P0-5（**已实施并验收**） | 无（互不依赖，可并行） | `app.py`、`auth.py`、`manager.py`、`config.py`、新增 `server/instances.py` | ✅ 单测 `test_instances.py`/`test_sessions_quota.py` + health/detail 与登录退避用例；A/B 实例手工验证见 §7 #8（2026-11-29） |
 | M4 | P1-1 / P1-5（**已实施**） | M3 的配额字段 | `pool.py`、`app.py`、`manager.py`、新增 `server/metrics.py` | ✅ 格式/指标/计数单测（`test_server_metrics.py`、`test_pool_unit.py`）+ `/api/metrics` 鉴权用例（2026-11-29） |
 | M5 | P1-2 / P1-3（**已实施并验收**） | M3 的实例登记 | `kernel.py`、`runtime.py`、`server/instances.py`、`server/metrics.py`、`server/app.py` | ✅ `-m sandbox` 15 passed / 2 skipped + 真机：对账回收死实例容器并记累计计数、超时后进程树无残留且变量保留、卡死内核硬复位后可用（2026-11-29） |
-| M6 | P1-4 宿主目录分桶（**已实施并验收**）/ P2-1(b) 只读根 + exec 流式（**已实施并验收**）/ P2-3 单一结果结构 + 审计事件（**已实施并验收**） | M3 | `paths.py`、`session.py`、`server/{store,app,file_store,migrate}.py`、`scripts/gc_data.py`；`sandbox/{transfer,kernel,runtime,pool}.py`、`config.py` | ✅ `test_owner_paths.py` + 535 passed / 15 sandbox；✅ `test_read_only_rootfs_with_exec_transfer` + 538 passed / 16 sandbox（2026-11-29，ADR-033）；✅ `test_exec_result_status.py` / `test_audit_events.py` + 556 passed / 16 sandbox（2026-11-30，ADR-034） |
+| M6 | P1-4 宿主目录分桶（**已实施并验收**）/ P2-1(b) 只读根 + exec 流式（**已实施并验收**）/ P2-3 单一结果结构 + 审计事件（**已实施并验收**） | M3 | `paths.py`、`session.py`、`server/{store,app,file_store,migrate}.py`、`scripts/gc_data.py`；`sandbox/{transfer,kernel,runtime,pool}.py`、`config.py` | ✅ `test_owner_paths.py` + 535 passed / 15 sandbox；✅ `test_read_only_rootfs_with_exec_transfer` + 538 passed / 16 sandbox（2026-11-29，ADR-033）；✅ `test_exec_result_status.py` / `test_audit_events.py` + 556 passed / 16 sandbox（2026-11-30，ADR-034）；✅ `test_server_workers.py` + 563 passed / 16 sandbox（2026-11-30，ADR-035） |
 
 - **M1 必须单独一个 PR**：切用户会同时改动上传、技能同步、内核启动三条链路，混在别的改造里出问题无法二分。
 - 每个 PR 都按 `AGENTS.md` 的验证清单跑：`ruff check .`、默认 474 个用例、涉及沙箱层补 `-m sandbox`、涉及技能 `tests/test_skills.py`。
@@ -409,7 +420,7 @@
 - **生命周期**：池 + 租约（ADR-013）、默认一次性（ADR-014）、`reap_stale` 阈值 `max(lease_idle_ttl, 3×cell_timeout)`、watchdog、空闲回收、退出清扫、租约失效自愈（ADR-025）。
 - **fail-closed**：所有容器异常上抛 `SandboxUnavailable`，没有 Local/静默降级路径；`runner.py:637` 把它变成用户可见错误而不是"看起来成功了"。
 - **资源参数单一来源**：`runtime_configs()` 被池（`pool.py:216`）与旧路径（`runtime.py:228-230,332`）共用，不存在两处常量漂移。
-- **运维边界（ADR-029）**：`/api/health` 只回存活状态、细节进需登录的 `/api/health/detail`；`--cleanup` 默认 dry-run 且按实例心跳过滤（`server/instances.py`）；每账号会话/轮次配额（`manager.py` `try_begin_turn`/`end_turn`）；登录失败按 用户名+IP 退避，429 + `Retry-After`（`auth.LoginThrottle`）。
+- **运维边界（ADR-029）**：`/api/health` 只回存活状态、细节进需登录的 `/api/health/detail`；`--cleanup` 默认 dry-run 且按实例心跳过滤（`server/instances.py`）；每账号会话/轮次配额（`manager.py` `try_begin_turn`/`end_turn`）；登录失败按 用户名+IP 退避，429 + `Retry-After`（`auth.LoginThrottle`）；多 worker 部署时池容量按 `ceil(POOL_SIZE/WORKERS)` 均分、每进程登记心跳与对账、关停钩子注销心跳（ADR-035）。
 - **可观测性（ADR-030）**：`/api/metrics` 输出 Prometheus 文本（手写、无依赖），覆盖会话/池/排队/取用/回收/销毁失败与「最近一次销毁错误」；销毁失败进重试队列而非静默丢弃；`/api/health/detail` 带 `pool_counters`。
 - **超时三段式与对账审计（ADR-031）**：超时先发 dash 兼容的 `kill -INT`（上游 `-SIGINT` 在 dash 下静默失败，且我们给 runner 正文加了恢复 SIGINT 默认处理的前导），再用 `/proc` 扫 runner 后代 TERM→KILL；中断后探活 3s 仍无响应才 `reset_kernel()` 硬复位内核（不 restart 容器，变量仅在硬复位这一极端场景丢失）。对账结果累加为 `/api/metrics` 的 `sandbox_reconcile_rounds_total`、`sandbox_ghosts_reclaimed_total{kind="dead_instance"|"unlabeled"}`、`sandbox_reconcile_failed_total`，并写「启动/周期对账审计」日志。
 - **只读根与 exec 流式传输（ADR-033）**：容器根 `read_only: True`，可写处收敛为 tmpfs 白名单（含 `state/skills/.interactive/.cache/.sandbox-pip-cache/home`）；上传/产物/内核命令通道全部走 `sandbox/transfer.py` 的 exec stdin/stdout，归档 API 不再参与；产物 `.part` + `os.replace` 原子落盘。
@@ -456,4 +467,4 @@
 - **版本固定**：判定基于 `llm-sandbox==0.3.46`（`pyproject.toml` 已锁）。升级上游时，`docker.py:383-384` 的 `user` 覆盖行为、`interactive.py:308-317` 的 runner 写入方式、`core/mixins.py:210-265` 的 tar 过滤都可能变——**升级必须重跑 §7 第 1、2、7 项**。
 - **行号会漂移**：证据以"文件 + 函数名/常量名"为准，行号是本次快照；用 `rg 'def runtime_configs' src/` 之类定位后再读。
 - **复跑**：`uv run ruff check .` → `uv run pytest -q -m "not sandbox and not pg"` → `uv run pytest -q -m sandbox`（需镜像 `sandbox-agent-runtime:py313`）。
-- **计数口径**：§2 的 60 条判定（2026-11-29 随 M1–M6 更新 = 达标 39 / 部分达标 15 / 缺失 3 / 不适用 3；"待实测"不是现状判定，只在 §7 列。
+- **计数口径**：§2 的 60 条判定（2026-11-30 复核 = 达标 39 / 部分达标 15 / 缺失 3 / 不适用 3；P2-2/P2-4 的收口让 §4 的 M6 行更新，但规范条目判定不变——P2-4 属部署形态约束，不对应独立条款；"待实测"不是现状判定，只在 §7 列。

@@ -297,6 +297,13 @@ class LeasePool:
 
                 client = self._client or docker.from_env()
                 self._client = client
+                logger.info(
+                    "容器池：workers=%d，本进程 max=%d prewarm=%d（总配额 POOL_SIZE=%d，ADR-035）",
+                    max(1, self._settings.workers),
+                    self._max_per_worker(),
+                    self._prewarm_per_worker(),
+                    self._settings.pool_size,
+                )
                 self._pool = create_pool_manager(
                     client=client,
                     backend=SandboxBackend.DOCKER,
@@ -314,10 +321,21 @@ class LeasePool:
             self._check_upstream(self._pool)
             return self._pool
 
+    def _max_per_worker(self) -> int:
+        """每进程的池容量：``--workers N`` 时按 WORKERS 均分，总容量≈POOL_SIZE（ADR-035）。"""
+        workers = max(1, self._settings.workers)
+        # ceil(pool_size / workers)，保证「12/5」不会变成每个 worker 只有 2 个（合计 10）
+        return max(1, -(-self._settings.pool_size // workers))
+
+    def _prewarm_per_worker(self) -> int:
+        return min(self._settings.pool_prewarm, self._max_per_worker())
+
     def _pool_config(self) -> PoolConfig:
+        max_size = self._max_per_worker()
+        prewarm = self._prewarm_per_worker()
         return PoolConfig(
-            max_pool_size=self._settings.pool_size,
-            min_pool_size=self._settings.pool_prewarm,
+            max_pool_size=max_size,
+            min_pool_size=prewarm,
             # 长驻池：上游默认空闲 5 分钟 / 存活 1 小时就会销毁容器，必须关掉
             idle_timeout=None,
             max_container_lifetime=None,
@@ -327,7 +345,7 @@ class LeasePool:
             health_check_interval=60.0,
             # 排队自己实现：需要"每请求超时 + 进度回调 + 压力回收"，上游 WAIT 只有一个全局超时
             exhaustion_strategy=ExhaustionStrategy.FAIL_FAST,
-            enable_prewarming=self._settings.pool_prewarm > 0,
+            enable_prewarming=prewarm > 0,
         )
 
     @staticmethod
@@ -536,7 +554,7 @@ class LeasePool:
             in_use=int(stats.get("in_use", 0)),
             idle=int(stats.get("idle", 0)),
             total=int(stats.get("total", 0)),
-            max_size=int(stats.get("max", self._settings.pool_size)),
+            max_size=int(stats.get("max", self._max_per_worker())),
         )
 
     def stats(self) -> dict[str, Any]:
@@ -545,8 +563,11 @@ class LeasePool:
         base: dict[str, Any] = {
             "enabled": True,
             "ready": False,
-            "max": self._settings.pool_size,
-            "prewarm": self._settings.pool_prewarm,
+            "max": self._max_per_worker(),
+            "prewarm": self._prewarm_per_worker(),
+            # 多 worker 部署时这两个字段说明"总配额被拆成了几份"（ADR-035）
+            "workers": max(1, self._settings.workers),
+            "configured_max": self._settings.pool_size,
             "total": 0,
             "in_use": 0,
             "idle": 0,

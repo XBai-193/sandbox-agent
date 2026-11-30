@@ -103,6 +103,7 @@ uv run sandbox-agent -f data/samples/sales_2024.xlsx
 # 6) Web 界面（可选）
 cd web && npm install && npm run build && cd ..
 uv run sandbox-agent-web            # http://127.0.0.1:8000
+uv run sandbox-agent-web --workers 2  # 多进程：每进程池 = ceil(POOL_SIZE/WORKERS)（ADR-035）
 .\scripts\start_agent.ps1           # 同上，带启动信息与日志文件（日常推荐）
 # 开发模式（热更新）：cd web && npm run dev → http://127.0.0.1:5173
 ```
@@ -321,7 +322,8 @@ runtime_configs = {
 | 环境变量                                   | 默认  | 含义                            |
 | -------------------------------------- | --- | ----------------------------- |
 | `SANDBOX_AGENT_POOL_ENABLED`           | 1   | 0 = 回到"一会话一容器"的旧行为            |
-| `SANDBOX_AGENT_POOL_SIZE`              | 12  | 容器数上限，约等于同时可执行的轮次数            |
+| `SANDBOX_AGENT_POOL_SIZE`              | 12  | 总容器数上限，约等于同时可执行的轮次数           |
+| `SANDBOX_AGENT_WORKERS`                | 1   | Web 进程数；>1 时每进程池 = `ceil(POOL_SIZE / WORKERS)`，总容量不放大（ADR-035） |
 | `SANDBOX_AGENT_POOL_PREWARM`           | 2   | 启动预热几个容器（只建容器，内核在首次使用时起）      |
 | `SANDBOX_AGENT_POOL_ACQUIRE_TIMEOUT_S` | 60  | 池满排队上限                        |
 | `SANDBOX_AGENT_LEASE_IDLE_TTL_S`       | 600 | 空闲多久归还容器（变量丢失，文件重放）           |
@@ -331,6 +333,8 @@ runtime_configs = {
 > `MEM_LIMIT` 是**每容器**上限：`POOL_SIZE × MEM_LIMIT` 只是理论上限，  
 > 不是实际占用；`MEM_LIMIT` 默认 3g 是因为 tmpfs 页也算进这个额度。开发机可以把  
 > `MEM_LIMIT` 降到 1g 并把 `POOL_SIZE` 调小（如 4），或用 `TMPFS_WORK_MB` 等单独收紧。
+> 开 `--workers N` 时容器池按进程各建一份，**每进程**容量是 `ceil(POOL_SIZE / WORKERS)`，
+> 预热容器总数是 `N × PREWARM`，内存预算要按进程数算（ADR-035）。
 
 **为什么容器内是非 root 用户**：llm-sandbox 的 Docker 后端建容器时把用户硬编码为 `root`  
 （`docker.py` 里 `"user": "root"`），但它随后 `container_config.update(runtime_configs)`，  
@@ -675,7 +679,7 @@ python scripts/sync_workbuddy_skill.py --check    # 只报告差异（返回码 
 
 ## 12. 已知限制
 
-- **单进程单池**：池是进程内资源，`uvicorn --workers > 1` 会让容量乘上进程数；横向扩展需要会话粘性路由与共享会话存储。容器标签里的实例 id 与 `workspace/.instances/` 心跳同理，只覆盖本机、单进程语义（ADR-029）。
+- **多 worker 部署**：`--workers N`（或 `SANDBOX_AGENT_WORKERS`）时每进程按 `ceil(POOL_SIZE / WORKERS)` 建池，总容量不随进程数放大；每个 worker 各自登记实例心跳、各自对账，`--cleanup` 能识别同机所有 worker 的活实例（ADR-035）。仍是进程内状态的部分：登录退避与每用户会话/轮次配额各限各的，横向扩展需要网关限速与会话粘性；`uvicorn --reload` 与多 worker 不兼容，Windows 硬杀进程会留下心跳文件（90s 后按过期回收）。
 - **登录默认关闭**：`SANDBOX_AGENT_AUTH_ENABLED=1` 才有账号体系与会话隔离（ADR-024）；关闭时 `/api/sessions/{id}/...` 只校验 id 是否存在，session_id 可枚举，上线前必须加登录与归属校验。开启后有按“用户名 + 客户端 IP”的失败退避与每账号会话/轮次配额，但都是**进程内**计数：多副本各限各的，公网部署仍建议在反代层做全局限速；令牌不支持单次吊销（ADR-024/ADR-029）。
 - **宿主目录按用户分桶（ADR-032）**：新上传进 `data/<owner_key>/`、新会话进 `workspace/<owner_key>/<sid>/`；旧平铺目录仍可读，用 `sandbox-agent-web --migrate-owners` 迁移（`data/` 里可能被多个用户共享的旧副本故意不搬，避免搬到某个人的桶里让别人读不到）。同机其他进程仍可读宿主磁盘，高合规场景应上对象存储 + 签名 URL。
 - **容器副本是临时的**：租约到期、watchdog 回收或外部删除后，容器里的文件会消失；下次使用会自动重租并从宿主 `data/` 重放已上传文件。若宿主副本也被清理，输入框会标记"已丢失"并提示重新上传（ADR-025）。
@@ -697,6 +701,7 @@ cd web && npm run dev               # 开发：Vite 5173，/api 代理到 8000
 # 进程被强杀（而非 Ctrl+C）时，沙箱容器会残留；先预演再删
 uv run sandbox-agent-web --cleanup        # 只打印会删哪些（按实例心跳判定，不动别的实例）
 uv run sandbox-agent-web --cleanup --yes  # 真正回收死实例残留
+uv run sandbox-agent-web --workers 2      # 多进程（每进程池容量均分，ADR-035）
 ```
 
 ### 13.1 功能与实现
