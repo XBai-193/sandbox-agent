@@ -45,7 +45,7 @@
 
 ## 2. 对照表
 
-> 60 条逐项判定：**达标 40 / 部分达标 15 / 缺失 2 / 不适用 3**（2026-11-30 复核）。详述见 §3，达标明细见 §5。
+> 60 条逐项判定：**达标 42 / 部分达标 14 / 缺失 1 / 不适用 3**（2026-11-30 复核）。详述见 §3，达标明细见 §5。
 
 ### A. 架构原则（规范 §3）
 
@@ -117,8 +117,8 @@
 | 44 | finally 双端清理 | MUST | attach 失败有清理；超时后靠容器 restart 复位（`kernel.py:82-108`） | 部分达标 |
 | 45 | 产物回收校验 | 五条校验 + 原子落盘 | 上游 tar 成员过滤 + 本项目只扫 `/sandbox/out` + `(size,mtime)` 指纹 + 5MB 上限（`runtime.py:850-922`）；但 `copy_from_runtime` 直接写最终路径（`runtime.py:887`），非 temp+`os.replace`，并发读可能拿到半截文件 | 部分达标 |
 | 46 | baseline-diff | SHOULD | 用 `_seen_artifacts` 指纹近似"只收新增"，但基线在进程内，重启后第一次会全量拉 | 部分达标 |
-| 47 | 销毁幂等 | 404 视为成功 | `except NotFound` 忽略；失败后 `remove(force=True)` 再失败只 warning（`pool.py:361-385`） | 部分达标 |
-| 48 | 销毁失败必须暴露 | MUST NOT 静默 | 再失败只 `logger.warning`，无计数/无对账队列 | **缺失** |
+| 47 | 销毁幂等 | 404 视为成功 | `NotFound` 视为成功；失败先 `remove(force=True)` 兜底，再失败进重试队列（`pool.py` 的 `_try_destroy` / `retry_destroy_pending`，ADR-030） | 达标 |
+| 48 | 销毁失败必须暴露 | MUST NOT 静默 | 失败走 `logger.error` + `destroy_failed_total` 计数 + 重试队列；`/api/metrics` 暴露 `destroy_failed_total`/`destroy_retry_pending`/`destroy_last_error_info`（ADR-030） | 达标 |
 | 49 | MUST 周期回收 | 60s 级周期 | `_reap_loop()` 间隔 `max(15, ttl/4)` + watchdog 15s（`manager.py:313-317`、`pool.py:428`） | 达标 |
 | 50 | 幽灵对账双向 | 容器 ↔ 会话字典 | 实例心跳（`server/instances.py`）+ 启动/5 分钟对账；`--cleanup` 默认 dry-run、按实例过滤（ADR-029） | 达标 |
 | 51 | 依赖安装白名单 | 运行时不装依赖 | 镜像预装 + `PIP_NO_INDEX=1`（`docker/Dockerfile:42`）+ `skip_environment_setup=True`，不提供安装接口 | 不适用 |
@@ -415,7 +415,7 @@
 
 ---
 
-## 5. 已达标项（40 条，即 §2 中判为"达标"的行）
+## 5. 已达标项（42 条，即 §2 中判为"达标"的行）
 
 - **隔离骨架**：`network_mode=none`（`config.py:115`、`pool.py:75`）、`cap_drop: ALL`（`pool.py:78`）、`no-new-privileges`（`pool.py:80`）、`init=True`（`pool.py:85`）、无宿主挂载、`pids_limit=256`（`pool.py:77`）。
 - **执行身份与资源五维**：容器内 `user: sandbox`（uid 1000，ADR-027）、`nano_cpus`/`memswap_limit`/`pids_limit`、`/sandbox/{data,work,out}` 三个 tmpfs（含 `mode=1777`）与 `ulimits` fsize/nofile（ADR-028）。
@@ -473,4 +473,4 @@
 - **版本固定**：判定基于 `llm-sandbox==0.3.46`（`pyproject.toml` 已锁）。升级上游时，`docker.py:383-384` 的 `user` 覆盖行为、`interactive.py:308-317` 的 runner 写入方式、`core/mixins.py:210-265` 的 tar 过滤都可能变——**升级必须重跑 §7 第 1、2、7 项**。
 - **行号会漂移**：证据以"文件 + 函数名/常量名"为准，行号是本次快照；用 `rg 'def runtime_configs' src/` 之类定位后再读。
 - **复跑**：`uv run ruff check .` → `uv run pytest -q -m "not sandbox and not pg"` → `uv run pytest -q -m sandbox`（需镜像 `sandbox-agent-runtime:py313`）。
-- **计数口径**：§2 的 60 条判定（2026-11-30 复核 = 达标 40 / 部分达标 15 / 缺失 2 / 不适用 3；P2-2/P2-4 的收口让 §4 的 M6 行更新，但规范条目判定不变——P2-4 属部署形态约束，不对应独立条款；"待实测"不是现状判定，只在 §7 列。
+- **计数口径**：§2 的 60 条判定（2026-11-30 复核 = 达标 42 / 部分达标 14 / 缺失 1 / 不适用 3；P2-2/P2-4 的收口让 §4 的 M6 行更新，但规范条目判定不变——P2-4 属部署形态约束，不对应独立条款；"待实测"不是现状判定，只在 §7 列。
