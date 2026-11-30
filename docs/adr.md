@@ -1543,3 +1543,62 @@ stdin 流、分块写 `cat > path` 可以 0.27s 写 5MB；`exec_start` 非 socke
   `workers=2`、`pool.max=6`、`configured_max=12`；`/api/metrics` 含
   `sandbox_workers 2`、`sandbox_pool_max 6`；两个 worker 各自登记心跳，池里
   各 2 个 idle 容器（合计 4 = 2×prewarm）。
+
+---
+
+## ADR-036 seccomp / AppArmor：沿用 Docker 默认 profile，AppArmor 在 Docker Desktop 不适用
+
+### 背景
+
+规范 §5.4 把 seccomp / AppArmor 列为 SHOULD。评审时（`docs/sandbox-gap-analysis.md`
+§3.13）的现状是"依赖 Docker 默认 seccomp 与 `docker-default` AppArmor profile，没有显式
+收紧"，判定为缺失。P2-2 的任务是把它要么落地、要么明确记录为不适用，并留下可复查的
+证据。
+
+### 决策
+
+1. **不自研 seccomp profile，沿用 Docker 默认 `profile=builtin`。** 默认 profile 覆盖约
+   300 个 syscall，容器内实测 `Seccomp: 2`（filter 模式）、`Seccomp_filters: 3`。自研的
+   风险是 pandas/numpy 的 `mmap/io_uring/memfd_create/clone3`、matplotlib 字体渲染等被
+   误拦，以"偶发段错误"形式炸且难归因；收益却主要是关掉几个提权相关 syscall，而我们
+   已 `cap_drop ALL` + 非 root + 只读根。
+2. **不显式传 `security_opt: ["seccomp=..."]`。** 自定义 profile 文件必须在 Docker daemon
+   所在主机（Docker Desktop 是 VM 内部），从 Windows 宿主路径无法被 daemon 读取；放进镜像
+   也没有用（daemon 只读宿主文件）。默认 profile 本来就会自动应用，显式声明只会引入一条
+   不可移植的配置。
+3. **AppArmor 在当前部署形态不适用。** 实测 Docker Desktop 的 LinuxKit VM：
+   `/sys/module/apparmor/parameters/enabled` = `N`，容器内 `/proc/self/attr/current` =
+   `kernel`，`docker info` 的 SecurityOptions 只有 `seccomp` 与 `cgroupns`。没有该模块
+   就无法挂 profile（`apparmor=...` 会直接失败）。将来上 k8s 或原生 Linux 时，用
+   `RuntimeDefault` / 自定义 profile，写进部署清单而不是本项目代码。
+4. **把加固姿态固化成回归断言。** 新增
+   `tests/test_pool_integration.py::test_container_security_posture`（`-m sandbox`）：
+   断言 `CapDrop == ["ALL"]`、无 `CapAdd`、`ReadonlyRootfs is True`、`SecurityOpt` 含
+   `no-new-privileges:true`、`MaskedPaths` 含 `/proc/kcore`、`ReadonlyPaths` 含
+   `/proc/sys`，容器内 `Seccomp: 2` / `NoNewPrivs: 1` / `CapEff: 0`。
+
+### 代价
+
+- 默认 profile 会允许一部分本可更严格限制的 syscall；在 `cap_drop ALL` + 非 root + 只读根
+  下可利用面很小，但不是零。
+- Windows / Docker Desktop 上无法验证 AppArmor，只能记录"不适用"；高合规部署需在目标
+  平台（k8s / 原生 Linux）再验一遍。
+- 保护水平跟随 Docker Engine 的默认 profile；升级 Engine 需要重跑这条 sandbox 用例
+  （已在测试里覆盖关键位）。
+
+### 否决
+
+- **自研 seccomp profile**：误拦的代价是随机崩溃与难归因，收益低于现有的加固叠加。
+- **`seccomp=unconfined`**：更弱，与目标相反。
+- **把 profile 文件放进镜像**：daemon 不读镜像内文件，不可行。
+- **在本项目里声明 AppArmor**：当前宿主没有 AppArmor，声明即失败。
+
+### 验证
+
+- 真机探针（2026-11-30）：`HostConfig.SecurityOpt` = `["no-new-privileges:true"]`、
+  `CapDrop` = `["ALL"]`、`CapAdd` = None、`ReadonlyRootfs` = True、12 条 `MaskedPaths`、
+  5 条 `ReadonlyPaths`；容器内 `Seccomp: 2`、`Seccomp_filters: 3`、`NoNewPrivs: 1`、
+  `CapEff: 0000000000000000`；`unshare -U` 被拒（`Operation not permitted`），`mount`
+  被拒（`must be superuser`）。
+- `tests/test_pool_integration.py::test_container_security_posture` 通过（`-m sandbox`，
+  该文件 9 passed）。

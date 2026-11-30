@@ -441,7 +441,7 @@ sandbox-agent-web --port 8000      # 启动时自动建表（pg_setup_on_start�
 | 层     | 机制                                                        | 挡住什么                      | 局限                             |
 | ----- | --------------------------------------------------------- | ------------------------- | ------------------------------ |
 | 1 意图  | `policy.py` AST 审查                                        | 联网导入、子进程、越界删除、敏感路径、动态执行告警 | **advisory**：只拒绝明显危险，不防精心构造的绕过 |
-| 2 运行时 | 断网 + 丢 cap + 容器内非 root 用户（uid 1000）+ 资源上限 + 无宿主挂载 + no-new-privileges | 数据外传、提权、宿主机文件访问、资源耗尽      | 容器逃逸类 0day 无法防                 |
+| 2 运行时 | 断网 + 丢 cap + 容器内非 root 用户（uid 1000）+ 只读根 + 资源上限 + 无宿主挂载 + no-new-privileges + Docker 默认 seccomp profile 与 masked/readonly paths（ADR-036） | 数据外传、提权、宿主机文件访问、资源耗尽      | 容器逃逸类 0day 无法防                 |
 | 3 供应链 | 镜像构建期冻结依赖 + 运行期 `PIP_NO_INDEX=1` + 无网络                    | 运行时装包、拉二阶段载荷              | 镜像本身需可信构建                      |
 | 4 人工  | 产物落盘路径 + JSONL 轨迹（含代码正文与 stdout 尾部，可回放整轮）+ 敏感操作拒绝说明          | 事后追责、复现、回归                | 需要人看                           |
 
@@ -450,6 +450,7 @@ sandbox-agent-web --port 8000      # 启动时自动建表（pg_setup_on_start�
 | 风险                     | 现状                     | 缓解建议                                                               |
 | ---------------------- | ---------------------- | ------------------------------------------------------------------ |
 | 容器内多租户共享 uid 1000 与可写层 | 一次性容器 + 每次租借重启清目录；非 root 已落地 | 复用模式（`POOL_REUSE_CONTAINERS=1`）下无法证明残留干净；高合规场景换 rootless Podman 或 k8s + `runAsNonRoot` |
+| seccomp/AppArmor 未显式收紧 | 沿用 Docker 默认 seccomp（`profile=builtin`，容器内 `Seccomp: 2`）+ 默认 masked/readonly paths（ADR-036） | AppArmor 在 Docker Desktop 的 VM 未启用，k8s/原生 Linux 用 `RuntimeDefault`；默认 profile 仍开放部分 syscall，靠 cap 全丢 + 非 root + 只读根叠加 |
 | 数据内容注入（表格里藏指令）         | 无法根除                   | 断网 + 产物需人工确认；敏感数据先脱敏再上传                                            |
 | 产物携带敏感信息               | 自动回传不过滤                | 回传目录与告警接入 DLP；必要时关闭自动回传                                            |
 | 内核/运行时 0day            | 无法防                    | 及时升级 Docker Engine；高风险场景加 gVisor/Kata                              |

@@ -12,7 +12,7 @@
 
 ## 1. 结论摘要
 
-**一句话**：P0、P1 与 P2-1(b)/P2-3 的改造（非 root、资源五维、配额/health/cleanup、指标、超时收割、对账审计、宿主目录分桶、只读根 + exec 流式传输、单一结果结构与审计事件）都已落地并验收（ADR-027～ADR-035）；剩余缺口只有 **P2-2 seccomp/AppArmor**（Docker Desktop 环境只做评估，见 §3.13）。
+**一句话**：P0、P1 与 P2-1(b)/P2-3/P2-4 的改造（非 root、资源五维、配额/health/cleanup、指标、超时收割、对账审计、宿主目录分桶、只读根 + exec 流式传输、单一结果结构与审计事件、多 worker 容量均分）都已落地并验收（ADR-027～ADR-035）；**P2-2 seccomp/AppArmor 已评估并收口**（ADR-036：沿用 Docker 默认 seccomp，AppArmor 在 Docker Desktop 不适用）。规范全部可落地条款已处理完毕。
 
 ### 1.1 五条 P0
 
@@ -24,7 +24,7 @@
 | P0-4 | `/api/health` 未鉴权却暴露模型/密钥/负载 | `server/auth.py:44-52` 把它列进 `PUBLIC_PATHS`；`server/app.py:364-374` 回 `model/base_url/has_key/sessions/pool` | 公开面只留 `{status}`，详情挪到需登录的 `/api/health/detail`（§3.4） |
 | P0-5 | `--cleanup` 无差别强删**全机**沙箱容器 | `server/app.py:757-771` 只按 `label=sandbox-agent=runtime` 全量 `remove(force=True)`；`pool.py:73` 明明打了 instance 标签却没用 | 活跃实例心跳 + 只删死实例容器 + 默认 dry-run（§3.5） |
 
-> **状态（2026-11-29）**：P0-1 已实施并验收（ADR-027，`b96c1d1`），P0-2 已实施并验收（ADR-028，`f5d6d3f`），P0-3 / P0-4 / P0-5 已实施并验收（ADR-029，`0384b4a`）；P1-1 / P1-5 已实施（ADR-030，见 §3.6 / §3.10）；P1-2 / P1-3 已实施并验收（ADR-031，见 §3.7 / §3.8）；P1-4 已实施并验收（ADR-032，见 §3.9）；P2-1(b) 已实施并验收（ADR-033，见 §3.12）；P2-3 已实施并验收（ADR-034，见 §3.14）；P2-4 多 worker 容量与对账已实施并验收（ADR-035，见 §3.15）。
+> **状态（2026-11-29）**：P0-1 已实施并验收（ADR-027，`b96c1d1`），P0-2 已实施并验收（ADR-028，`f5d6d3f`），P0-3 / P0-4 / P0-5 已实施并验收（ADR-029，`0384b4a`）；P1-1 / P1-5 已实施（ADR-030，见 §3.6 / §3.10）；P1-2 / P1-3 已实施并验收（ADR-031，见 §3.7 / §3.8）；P1-4 已实施并验收（ADR-032，见 §3.9）；P2-1(b) 已实施并验收（ADR-033，见 §3.12）；P2-3 已实施并验收（ADR-034，见 §3.14）；P2-4 多 worker 容量与对账已实施并验收（ADR-035，见 §3.15）；P2-2 seccomp/AppArmor 已评估并验收（ADR-036，见 §3.13）。
 
 **如果只做一件事**（M1 之前的口径；2026-11-29 已完成）：做 P0-1。因为它直接推翻了 `README.md:13` 安全表里"非 root 镜像"的承诺，而规范 §5.4 把"非 root"列为 MUST；其余 P0 都是"能力缺失"，P0-1 是"承诺与实现不符"。
 
@@ -45,7 +45,7 @@
 
 ## 2. 对照表
 
-> 60 条逐项判定：**达标 39 / 部分达标 15 / 缺失 3 / 不适用 3**（2026-11-30 复核）。详述见 §3，达标明细见 §5。
+> 60 条逐项判定：**达标 40 / 部分达标 15 / 缺失 2 / 不适用 3**（2026-11-30 复核）。详述见 §3，达标明细见 §5。
 
 ### A. 架构原则（规范 §3）
 
@@ -75,7 +75,7 @@
 | 17 | 网络默认禁 | MUST | `network_mode="none"` 默认（`config.py:115`） | 达标 |
 | 18 | read_only rootfs | SHOULD | `read_only: True`；运行时要写的路径（含 state/skills/通道/缓存/home）全部 tmpfs 白名单，文件进出走 exec 流式（§3.12 已修，ADR-033） | 达标 |
 | 19 | drop ALL caps + no-new-privileges | SHOULD | `cap_drop: ALL` + `no-new-privileges`，`DAC_OVERRIDE` 已随 ADR-027 移除 | 达标 |
-| 20 | seccomp/AppArmor | SHOULD | 依赖 Docker 默认 profile，未显式收紧（§3.13） | **缺失** |
+| 20 | seccomp/AppArmor | SHOULD | Docker 默认 seccomp `profile=builtin` 生效（`Seccomp: 2`、`Seccomp_filters: 3`），12 条 `MaskedPaths` / 5 条 `ReadonlyPaths` 在；AppArmor 在 Docker Desktop 的 VM 未启用、记录为不适用（ADR-036，§3.13） | 达标 |
 | 21 | 黑名单不当边界 | MUST NOT | `sandbox/policy.py` 明确定位为 advisory AST，ADR-004 声明"不是安全边界" | 达标 |
 | 22 | 错误脱敏 | 不泄漏宿主路径 | `_redact()` 只抹 `npipe/unix/tcp/ssh` URL；Docker 异常文本可能带宿主路径 | 部分达标 |
 | 23 | 子进程环境白名单 | 不改 `os.environ` | 本项目不在宿主执行用户代码（无子进程面） | 不适用 |
@@ -345,10 +345,15 @@
 
 ### 3.13 P2-2 seccomp / AppArmor
 
-- **现状**：依赖 Docker 默认的 seccomp（~300 syscall 白名单）与 `docker-default` AppArmor profile，没有显式收紧；`docker compose` 的 runtime 服务也没有 `security_opt` 之外的声明。
+> **状态（2026-11-30）**：已评估并验收（ADR-036）。结论 = 沿用 Docker 默认 seccomp `profile=builtin`（容器内 `Seccomp: 2`、`Seccomp_filters: 3`）；自研 profile 因 daemon 文件位置不可移植（Docker Desktop 是 VM）而不做；AppArmor 在该 VM 未启用（`/sys/module/apparmor/parameters/enabled` = `N`），记录为"当前部署形态不适用"，将来 k8s/原生 Linux 用 `RuntimeDefault`。加固姿态已固化为 `tests/test_pool_integration.py::test_container_security_posture`。
+
 - **条款**：§5.4 seccomp/AppArmor SHOULD。
-- **改法**：先显式声明 `security_opt: ["no-new-privileges:true"]`（已有）+ 可选的自定义 seccomp profile；必须实测 pandas/numpy 的 `mmap/io_uring/memfd_create/clone3` 与 matplotlib 字体渲染不被拦，否则会以"偶发段错误"形式炸。建议 A/B：默认 profile vs 自定义，跑 13 个 sandbox 用例 + evals 的大文件用例。
-- **风险**：过严会随机崩，且难归因；没有专业 profile 维护就别自研。
+- **实施前现状**：依赖 Docker 默认 profile，没有显式收紧，判定为缺失；`docker compose` 的 runtime 服务也没有额外声明。
+- **关键发现（真机）**：`docker info` 的 SecurityOptions = `["name=seccomp,profile=builtin", "name=cgroupns"]`；容器内 `/proc/self/status` 为 `Seccomp: 2`、`Seccomp_filters: 3`、`NoNewPrivs: 1`、`CapEff: 0000000000000000`；`HostConfig` 带 12 条 `MaskedPaths`（含 `/proc/kcore`）与 5 条 `ReadonlyPaths`（含 `/proc/sys`）；`unshare -U` → `Operation not permitted`，`mount` → `must be superuser`；AppArmor 模块 `enabled=N`、`/proc/self/attr/current` = `kernel`。
+- **改法**：不改 `runtime_configs`（默认 profile 自动生效）；把"默认 seccomp 在生效 + masked/readonly paths 在 + cap 全丢 + 只读根"固化成回归用例；k8s 部署清单里补 `appArmorProfile: RuntimeDefault`（属部署而非代码）。
+- **代价**：默认 profile 仍开放部分 syscall（靠 `cap_drop ALL` + 非 root + 只读根叠加缓解）；Windows 上无法验证 AppArmor。
+- **验证**：`test_container_security_posture`（`-m sandbox`，文件 9 passed）；`unshare -U` / `mount` 均被拒。
+- **否决**：自研 seccomp profile（误拦会随机崩且难归因）、`seccomp=unconfined`、把 profile 放进镜像（daemon 只读宿主文件）、在本项目声明 AppArmor（宿主没有该模块）。
 
 ### 3.14 P2-3 执行结果结构与审计事件
 
@@ -374,7 +379,7 @@
 > 容器的 409 Conflict 视为回收成功。真机冒烟（`--workers 2`）：
 > `/api/health/detail` → `workers=2`、`pool.max=6`、`configured_max=12`；
 > `/api/metrics` → `sandbox_workers 2`、`sandbox_pool_max 6`；两个 worker 各 2 个 idle 容器。
-> `-m "not pg"` 563 passed / `-m sandbox` 16 passed。相关用例：
+> `-m "not pg"` 564 passed / `-m sandbox` 17 passed。相关用例：
 > `tests/test_server_workers.py`、`tests/test_pool_unit.py::test_worker_split_*`。
 
 ### 3.15 P2-4 多进程部署的容量与对账
@@ -401,7 +406,7 @@
 | M3 | P0-4 / P0-3 / P0-5（**已实施并验收**） | 无（互不依赖，可并行） | `app.py`、`auth.py`、`manager.py`、`config.py`、新增 `server/instances.py` | ✅ 单测 `test_instances.py`/`test_sessions_quota.py` + health/detail 与登录退避用例；A/B 实例手工验证见 §7 #8（2026-11-29） |
 | M4 | P1-1 / P1-5（**已实施**） | M3 的配额字段 | `pool.py`、`app.py`、`manager.py`、新增 `server/metrics.py` | ✅ 格式/指标/计数单测（`test_server_metrics.py`、`test_pool_unit.py`）+ `/api/metrics` 鉴权用例（2026-11-29） |
 | M5 | P1-2 / P1-3（**已实施并验收**） | M3 的实例登记 | `kernel.py`、`runtime.py`、`server/instances.py`、`server/metrics.py`、`server/app.py` | ✅ `-m sandbox` 15 passed / 2 skipped + 真机：对账回收死实例容器并记累计计数、超时后进程树无残留且变量保留、卡死内核硬复位后可用（2026-11-29） |
-| M6 | P1-4 宿主目录分桶（**已实施并验收**）/ P2-1(b) 只读根 + exec 流式（**已实施并验收**）/ P2-3 单一结果结构 + 审计事件（**已实施并验收**） | M3 | `paths.py`、`session.py`、`server/{store,app,file_store,migrate}.py`、`scripts/gc_data.py`；`sandbox/{transfer,kernel,runtime,pool}.py`、`config.py` | ✅ `test_owner_paths.py` + 535 passed / 15 sandbox；✅ `test_read_only_rootfs_with_exec_transfer` + 538 passed / 16 sandbox（2026-11-29，ADR-033）；✅ `test_exec_result_status.py` / `test_audit_events.py` + 556 passed / 16 sandbox（2026-11-30，ADR-034）；✅ `test_server_workers.py` + 563 passed / 16 sandbox（2026-11-30，ADR-035） |
+| M6 | P1-4 宿主目录分桶（**已实施并验收**）/ P2-1(b) 只读根 + exec 流式（**已实施并验收**）/ P2-3 单一结果结构 + 审计事件（**已实施并验收**） | M3 | `paths.py`、`session.py`、`server/{store,app,file_store,migrate}.py`、`scripts/gc_data.py`；`sandbox/{transfer,kernel,runtime,pool}.py`、`config.py` | ✅ `test_owner_paths.py` + 535 passed / 15 sandbox；✅ `test_read_only_rootfs_with_exec_transfer` + 538 passed / 16 sandbox（2026-11-29，ADR-033）；✅ `test_exec_result_status.py` / `test_audit_events.py` + 556 passed / 16 sandbox（2026-11-30，ADR-034）；✅ `test_server_workers.py` + 563 passed / 16 sandbox（2026-11-30，ADR-035）；✅ `test_container_security_posture` + 564 passed / 17 sandbox（2026-11-30，ADR-036） |
 
 - **M1 必须单独一个 PR**：切用户会同时改动上传、技能同步、内核启动三条链路，混在别的改造里出问题无法二分。
 - 每个 PR 都按 `AGENTS.md` 的验证清单跑：`ruff check .`、默认 474 个用例、涉及沙箱层补 `-m sandbox`、涉及技能 `tests/test_skills.py`。
@@ -410,7 +415,7 @@
 
 ---
 
-## 5. 已达标项（39 条，即 §2 中判为"达标"的行）
+## 5. 已达标项（40 条，即 §2 中判为"达标"的行）
 
 - **隔离骨架**：`network_mode=none`（`config.py:115`、`pool.py:75`）、`cap_drop: ALL`（`pool.py:78`）、`no-new-privileges`（`pool.py:80`）、`init=True`（`pool.py:85`）、无宿主挂载、`pids_limit=256`（`pool.py:77`）。
 - **执行身份与资源五维**：容器内 `user: sandbox`（uid 1000，ADR-027）、`nano_cpus`/`memswap_limit`/`pids_limit`、`/sandbox/{data,work,out}` 三个 tmpfs（含 `mode=1777`）与 `ulimits` fsize/nofile（ADR-028）。
@@ -425,6 +430,7 @@
 - **超时三段式与对账审计（ADR-031）**：超时先发 dash 兼容的 `kill -INT`（上游 `-SIGINT` 在 dash 下静默失败，且我们给 runner 正文加了恢复 SIGINT 默认处理的前导），再用 `/proc` 扫 runner 后代 TERM→KILL；中断后探活 3s 仍无响应才 `reset_kernel()` 硬复位内核（不 restart 容器，变量仅在硬复位这一极端场景丢失）。对账结果累加为 `/api/metrics` 的 `sandbox_reconcile_rounds_total`、`sandbox_ghosts_reclaimed_total{kind="dead_instance"|"unlabeled"}`、`sandbox_reconcile_failed_total`，并写「启动/周期对账审计」日志。
 - **只读根与 exec 流式传输（ADR-033）**：容器根 `read_only: True`，可写处收敛为 tmpfs 白名单（含 `state/skills/.interactive/.cache/.sandbox-pip-cache/home`）；上传/产物/内核命令通道全部走 `sandbox/transfer.py` 的 exec stdin/stdout，归档 API 不再参与；产物 `.part` + `os.replace` 原子落盘。
 - **宿主目录按用户分桶（ADR-032）**：`paths.py` 统一算桶，`workspace/<owner_key>/<sid>/` 与 `data/<owner_key>/<file>` 隔离多用户；旧平铺可读、`--migrate-owners` 幂等迁移；上传临时目录也进桶；`gc_data.py` 双布局遍历。
+- **容器加固姿态（ADR-036）**：Docker 默认 seccomp `profile=builtin` 在生效（容器内 `Seccomp: 2`、`NoNewPrivs: 1`、`CapEff: 0`），12 条 `MaskedPaths` 与 5 条 `ReadonlyPaths` 由默认 profile 提供；AppArmor 在 Docker Desktop 的 VM 未启用，记录为不适用。该姿态由 `test_container_security_posture` 回归保护。
 - **单一结果结构与审计事件（ADR-034）**：`ExecResult.status`（`success|error|timeout|resource_limit`）/`duration_s`/`outputs`（含 sha256 前 16）成为工具回显与 trace 的单一来源；`audit.py` 把 `session.created|opened|destroyed|executed|file_read|reconciled` 写成 JSON 行（`sandbox_agent.audit` logger），与 trace 互补而不重复正文。
 - **静态审查定位正确**：`policy.py` 明确 advisory、语法错误放行、ADR-004 声明"不是安全边界"，与规范 §5.5 一致。
 - **日志**：服务进程日志统一走 `logger`（`--log-file`/`--log-level`）；`print` 只出现在两处非请求路径的 CLI/注入代码——`--cleanup` 的终端输出（`app.py:795-798`）、emit bootstrap 的容器内代码（`kernel.py:39`），另有 `server/history/backfill.py` 的迁移脚本输出。
@@ -467,4 +473,4 @@
 - **版本固定**：判定基于 `llm-sandbox==0.3.46`（`pyproject.toml` 已锁）。升级上游时，`docker.py:383-384` 的 `user` 覆盖行为、`interactive.py:308-317` 的 runner 写入方式、`core/mixins.py:210-265` 的 tar 过滤都可能变——**升级必须重跑 §7 第 1、2、7 项**。
 - **行号会漂移**：证据以"文件 + 函数名/常量名"为准，行号是本次快照；用 `rg 'def runtime_configs' src/` 之类定位后再读。
 - **复跑**：`uv run ruff check .` → `uv run pytest -q -m "not sandbox and not pg"` → `uv run pytest -q -m sandbox`（需镜像 `sandbox-agent-runtime:py313`）。
-- **计数口径**：§2 的 60 条判定（2026-11-30 复核 = 达标 39 / 部分达标 15 / 缺失 3 / 不适用 3；P2-2/P2-4 的收口让 §4 的 M6 行更新，但规范条目判定不变——P2-4 属部署形态约束，不对应独立条款；"待实测"不是现状判定，只在 §7 列。
+- **计数口径**：§2 的 60 条判定（2026-11-30 复核 = 达标 40 / 部分达标 15 / 缺失 2 / 不适用 3；P2-2/P2-4 的收口让 §4 的 M6 行更新，但规范条目判定不变——P2-4 属部署形态约束，不对应独立条款；"待实测"不是现状判定，只在 §7 列。

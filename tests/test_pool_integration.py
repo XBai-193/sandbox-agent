@@ -374,3 +374,43 @@ def test_timeout_resets_unresponsive_kernel(settings: Settings, docker_ready: No
     finally:
         session.close()
         pool.close()
+
+
+def test_container_security_posture(settings: Settings, docker_ready: None) -> None:
+    """核对容器实际的加固姿态：默认 seccomp、masked/readonly paths、cap 全丢。
+
+    P2-2 的评估结论是"维持 Docker 默认 seccomp profile、AppArmor 在本部署形态
+    不适用"（ADR-036）；这里把默认 profile 真的在生效这件事变成回归断言，避免
+    未来某次 runtime_configs 改动悄悄把 seccomp/masked paths 关掉。
+    """
+    docker = pytest.importorskip("docker")
+    client = docker.from_env()
+    tuned = settings.model_copy(
+        update={"pool_size": 1, "pool_prewarm": 0, "pool_acquire_timeout_s": 30}
+    )
+    pool = LeasePool(tuned)
+    pool.start()
+    session = Session.create(tuned, pool=pool)
+    try:
+        session.ensure_runtime()
+        container_id = session.runtime.stats["lease"]["container"]
+        container = client.containers.get(container_id)
+        host = container.attrs["HostConfig"]
+
+        assert host.get("CapDrop") == ["ALL"]
+        assert not host.get("CapAdd"), host.get("CapAdd")
+        assert host.get("ReadonlyRootfs") is True
+        assert "no-new-privileges:true" in host.get("SecurityOpt", [])
+        assert "/proc/kcore" in host.get("MaskedPaths", [])
+        assert "/proc/sys" in host.get("ReadonlyPaths", [])
+
+        probe = container.exec_run(
+            ["/bin/sh", "-c", "grep -E 'Seccomp|NoNewPrivs|CapEff' /proc/self/status"],
+        )
+        output = probe.output or b""
+        assert b"Seccomp:" in output and b"Seccomp:\t2" in output, output
+        assert b"NoNewPrivs:\t1" in output, output
+        assert b"CapEff:\t0000000000000000" in output, output
+    finally:
+        session.close()
+        pool.close()
