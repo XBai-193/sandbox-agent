@@ -59,7 +59,7 @@ SKILLS_SYSTEM_PROMPT_ZH = """\
 - 技能自带的脚本用 `run_skill_script(技能名, 脚本名, 参数)` 执行，产物写到 `/sandbox/out`。
 - 技能要求"数字只抄脚本输出的 SUMMARY"时，一个字都不要自己算。
 
-**如果用户明确点名了某个技能**（例如「用 access-latency-report 跑一下」），
+**如果用户明确点名了某个技能**（例如「用 ai-to-echarts 跑一下」），
 系统会直接把该技能的正文贴进对话——此时不必再 `read_file`，按正文执行即可。
 """
 
@@ -205,8 +205,7 @@ def match_skills(question: str, skills: list[SkillMeta], *, limit: int = 2, min_
     """关键词打分，用于 pinned_skills 的确定性兜底。
 
     命中名字算 6 分，每个关键词按长度加分（上限 6）。阈值 3 意味着长度 ≥3 的关键词
-    单独出现就足够命中——所以关键词要写"口令"级的完整短语（`access-latency-report`
-    只登记「接入时延分析」），写成「接入时延」这类宽词会把技能误 pin 进来。
+    单独出现就足够命中——所以关键词要写"口令"级的完整短语，宽词会把技能误 pin 进来。
     """
     text = (question or "").lower()
     if not text.strip():

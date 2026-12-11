@@ -364,7 +364,7 @@ matplotlib 保留给箱线图、热力图、多子图、3D 等 ECharts 表达力
 
 ### 追加（2026-10-30）：description 只写"路由信息"，判定细则写正文
 
-`access-latency-report` 的 description 一度写到 338 字，塞进了"触发口令严格限定 + 四条反例清单"。
+早期一个业务技能的 description 一度写到 338 字，塞进了"触发口令严格限定 + 四条反例清单"。
 实测（同一问题、`temperature=0`、`reasoning_effort=medium`）：模型在思考里把同一条口令**重复引用 12 次**，
 依次得出"不命中 → 但意图明显符合 → 不命中"，直到把 8000 token 输出预算烧光
 （`finish_reason=length`、正文只剩 209 字）。把描述压到 92 字、细则移进正文后，同一问题思考 236-254 字、

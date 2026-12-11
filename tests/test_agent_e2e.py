@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pandas as pd
@@ -152,87 +151,6 @@ def test_end_to_end(settings, docker_ready: None, tmp_path: Path) -> None:
     trace = (session.directory / "trace.jsonl").read_text(encoding="utf-8")
     assert '"event": "exec"' in trace
     assert "monthly_revenue.png" in trace
-
-
-def _skill_script() -> list[AIMessage]:
-    return [
-        AIMessage(
-            content="",
-            tool_calls=[
-                {
-                    "name": "read_file",
-                    "args": {"file_path": "/skills/access-latency-report/SKILL.md", "limit": 1000},
-                    "id": "call-read-skill",
-                }
-            ],
-        ),
-        AIMessage(
-            content="",
-            tool_calls=[
-                {
-                    "name": "run_skill_script",
-                    "args": {
-                        "skill": "access-latency-report",
-                        "script": "latency_report.py",
-                        "arguments": (
-                            "--input /sandbox/data/ntn1.json "
-                            "--emit spec --spec-dir /sandbox/out --md /sandbox/out/latency_report.md "
-                            "--title 'ntn 接入时延分析'"
-                        ),
-                    },
-                    "id": "call-skill",
-                }
-            ],
-        ),
-        AIMessage(content="接入成功率 98.7%，高时延主因是搜网阶段。\n\n[[chart:latency_cause.chart.json]]"),
-    ]
-
-
-def test_skill_end_to_end(settings, docker_ready: None, tmp_path: Path) -> None:
-    """真实技能 + 真实容器：读正文 → 跑脚本 → 3 张图回传 → 引用占位符。"""
-    repo_skills = Path(__file__).resolve().parents[1] / "skills"
-    if not (repo_skills / "access-latency-report" / "SKILL.md").is_file():
-        pytest.skip("仓库没有 access-latency-report 技能")
-    source = Path(__file__).resolve().parents[1] / "data" / "ntn1.json"
-    if not source.is_file():
-        pytest.skip("缺少样本数据 data/ntn1.json")
-
-    config = settings.model_copy(update={"skills_dir": repo_skills})
-    session = Session.create(config)
-    try:
-        session.upload(source)
-        agent = build_agent(session, model=ScriptedChatModel(responses=_skill_script()))
-        result = agent.invoke(
-            {"messages": [HumanMessage(content="ntn1.json 做一下接入时延分析")]},
-            config={"recursion_limit": 40, "configurable": {"thread_id": "e2e"}},
-        )
-    finally:
-        session.close()
-
-    joined = "\n".join(m.content for m in result["messages"] if isinstance(m, ToolMessage))
-    # 1) 技能正文能被读到（正文里必然出现这三条铁律之一）
-    assert "必须跑脚本" in joined
-    # 2) 脚本真的跑出了 SUMMARY
-    assert "SUMMARY {" in joined
-    # 2.1) 图表由 ai-to-echarts 编译（不是脚本手写 spec）
-    assert "图表编译：ai-to-echarts" in joined
-    # 3) 三张图 + 一份 Markdown 都回传到了本机（chart.json 已被宿主转换成 option）
-    artifacts = session.directory / "artifacts"
-    for name in ("access_success_pie", "latency_dist", "latency_cause"):
-        path = artifacts / f"{name}.chart.json"
-        assert path.is_file(), f"{name} 未回传"
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        assert payload["series"], f"{name} 没有系列"
-        if name in {"latency_dist", "latency_cause"}:
-            # 柱线组合由 ai-to-echarts 的 combo 编译器生成，不是脚本手写 spec
-            assert [item["type"] for item in payload["series"]] == ["bar", "line"]
-    assert (artifacts / "latency_report.md").is_file()
-    # 4) 轨迹记录了技能同步与脚本执行
-    trace = (session.directory / "trace.jsonl").read_text(encoding="utf-8")
-    assert '"event": "skill_sync"' in trace
-    assert "skill:access-latency-report/latency_report.py" in trace
-    # 5) 最终回答保留了图表占位符
-    assert "[[chart:latency_cause.chart.json]]" in result["messages"][-1].content
 
 
 def test_multiturn_reuses_variables(settings, docker_ready: None, tmp_path: Path) -> None:

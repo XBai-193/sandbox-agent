@@ -145,30 +145,7 @@ def test_repo_skill_matches_its_own_name() -> None:
         pytest.skip("仓库没有 skills/ 目录")
     settings = Settings(_env_file=None, skills_dir=root)
     names = [skill.name for skill in scan_skills(settings)]
-    assert "access-latency-report" in names
     assert "ai-to-echarts" in names
-
-
-def test_latency_skill_needs_trigger_phrase() -> None:
-    """接入时延分析只认「接入时延分析」口令：侧面提问不能把它 pin 进来。
-
-    需求方明确要求：只有 `xxx接入时延分析` / `xxx接入时延分析报告` 才执行本技能。
-    这条约束靠两处保证——description（模型判断）与 metadata.keywords（确定性 pin），
-    后者一旦被人加回「接入时延」「时延分析」这类宽词，本用例就会红。
-    """
-    root = Path(__file__).resolve().parents[1] / "skills"
-    if not (root / "access-latency-report" / "SKILL.md").is_file():
-        pytest.skip("仓库没有 access-latency-report 技能")
-    settings = Settings(_env_file=None, skills_dir=root)
-    skills = [skill for skill in scan_skills(settings) if skill.name == "access-latency-report"]
-
-    assert [skill.name for skill in match_skills("ntn1-5 接入时延分析", skills)] == ["access-latency-report"]
-    assert [skill.name for skill in match_skills("宽演终端接入时延分析报告", skills)] == ["access-latency-report"]
-    # 显式点名技能名是既定能力（产品既有约定），不算"误触发"，保留
-    assert [skill.name for skill in match_skills("用 access-latency-report 跑一下", skills)] == ["access-latency-report"]
-
-    for side_question in ("这批终端的接入成功率多少", "高时延主要卡在哪个阶段", "接入时延太高了帮我看看"):
-        assert match_skills(side_question, skills) == []
 
 
 def test_skill_description_stays_routing_sized() -> None:

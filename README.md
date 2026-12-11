@@ -170,7 +170,7 @@ sandbox-agent/
 │   ├── sandbox_shell.ps1     # 同上（Windows）
 │   └── make_sample_data.py   # 生成演示数据
 ├── skills/                   # 技能：按需加载的方法论（SKILL.md + scripts/ + references/）
-│   └── access-latency-report # 接入时延分析报告（3 图 + 正文，口径写死）
+│   └── ai-to-echarts         # 图表 spec 编译器（受限 schema + 暗色主题）
 ├── src/sandbox_agent/
 │   ├── cli.py                # REPL / 一次性提问 / doctor
 │   ├── agent.py              # create_agent 装配、历史裁剪
@@ -608,11 +608,6 @@ e2e 用**脚本模型**（`tests/scripted_model.py`）替代真实 LLM，确定�
 `SKILL.md` 里的 `name`：
 
 ```
-skills/access-latency-report/
-├── SKILL.md          # frontmatter: name / description（必填） / metadata.keywords（用于关键词命中）
-├── references/       # 可选：口径、字段表、图例说明，模型按需 read_file
-└── scripts/          # 可选：容器内执行的脚本，必须在文件末尾暴露 main()
-
 skills/ai-to-echarts/
 ├── SKILL.md          # 图表契约、选型规则、宿主差异
 ├── references/       # 数据契约、排版、模板、自检、反模式
@@ -629,13 +624,12 @@ skills/ai-to-echarts/
    在思考里把同一口令重复引用 12 次，直到烧光输出预算）。
 2. 用户问题命中 `metadata.keywords` 时会**强制 pin** 一次正文（`runner.skills_to_pin`），
    保证小模型也不会跳过；pin 注入的消息不写回历史，每个技能每会话只 pin 一次。
-   **关键词要写"口令级"的完整短语**（`access-latency-report` 只登记「接入时延分析」）：
-   宽词（如「接入时延」「时延分析」）会让技能在无关提问上被误 pin，
-   `tests/test_skills.py::test_latency_skill_needs_trigger_phrase` 守着这条。
+   **关键词要写"口令级"的完整短语**：宽词会让技能在无关提问上被误 pin，
+   例如「生成图表」这类宽词不应登记，应写技能名或明确短语。
 3. `scripts/` 与 `references/` 在 attach 时拷到容器 `/sandbox/skills/<name>/`，换租会重放；
    被改过则按 `(size, mtime)` 覆盖回宿主版本。**`SKILL.md` 不进容器**。
    执行任一技能脚本前会同步**全部**技能，因此技能之间可以互相调用
-   （`access-latency-report --emit spec` → `ai-to-echarts/scripts/chart.py`）。
+   （例如某技能调用同级的 `ai-to-echarts/scripts/chart.py` 编译图表）。
 4. 脚本用 `runpy.run_path(..., run_name='skill_main')` 执行并显式调用 `main()`，
    所以 `if __name__ == "__main__":` 不会触发——入口必须是可调用的函数。
 
@@ -652,7 +646,7 @@ python scripts/sync_workbuddy_skill.py            # 同步全部技能
 python scripts/sync_workbuddy_skill.py --check    # 只报告差异（返回码 1 = 有差异）
 ```
 
-挂好之后**重启会话**，技能列表里会出现 `access-latency-report` 与 `ai-to-echarts`。
+挂好之后**重启会话**，技能列表里会出现 `ai-to-echarts`。
 
 > **为什么不用目录联接（junction / symlink）**：实测 Node 的
 > `fs.readdirSync(dir, {withFileTypes: true})` 对 junction 返回
@@ -666,17 +660,17 @@ python scripts/sync_workbuddy_skill.py --check    # 只报告差异（返回码 
 
 | 环境 | 执行方式 | 依赖 |
 | --- | --- | --- |
-| sandbox-agent 产品 | `run_skill_script`（容器内，`/sandbox/*`） | 镜像已内置 pandas |
-| WorkBuddy / 其他 Agent | shell 跑 `latency_report.py` | 用项目 `.venv`；JSON 输入连 pandas 都不需要 |
+| sandbox-agent 产品 | `run_skill_script`（容器内，`/sandbox/*`） | 图表编译本身只需 stdlib |
+| WorkBuddy / 其他 Agent | shell 跑 `chart.py` | 用项目 `.venv`；请求 JSON 是纯文本，无第三方依赖 |
 
 验证：在 WorkBuddy 里让它跑一次
 
 ```bash
-.venv/Scripts/python.exe .workbuddy/skills/access-latency-report/scripts/latency_report.py \
-  --input data/ntn1.json --emit offline --out latency_report.html
+.venv/Scripts/python.exe .workbuddy/skills/ai-to-echarts/scripts/chart.py \
+  --input skills/ai-to-echarts/examples/01-region-bar.request.json --out .
 ```
 
-输出 `SUMMARY {"attempt": 200, ...}` 即说明链路通。
+输出 `[ai-to-echarts] 产物：...chart.json` 与 `SUMMARY {...}` 即说明链路通。
 
 ---
 
@@ -920,8 +914,8 @@ echarts 用静态具名导入 + `defineAsyncComponent` 保持可 tree-shaking；
 ### 14.6 ai-to-echarts 技能
 
 图表生成由 `skills/ai-to-echarts/` 统一负责，宿主只保留**安全边界 + 暗色主题**。
-`access-latency-report --emit spec` 也已改为在脚本内调用 `ai-to-echarts` 的编译器，
-因此固定报告的三张图同样走这条链路；两份技能需要安装在同一父目录（仓库的 `skills/` 已满足）。
+其他技能若需出图，可在脚本内调用 `ai-to-echarts` 的编译器；此时两份技能需要安装在同一父目录
+（仓库的 `skills/` 已满足）。
 
 | 层 | 负责什么 |
 | --- | --- |

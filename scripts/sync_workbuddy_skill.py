@@ -10,7 +10,7 @@ Windows 的目录联接（junction）在 Node 的 `readdirSync(withFileTypes)` �
 
     python scripts/sync_workbuddy_skill.py            # 同步全部技能
     python scripts/sync_workbuddy_skill.py --check    # 只报告差异，不写盘（CI 友好）
-    python scripts/sync_workbuddy_skill.py access-latency-report
+    python scripts/sync_workbuddy_skill.py ai-to-echarts
 
 改完 `skills/` 里的东西记得跑一次；`--check` 返回码 1 表示有差异。
 """

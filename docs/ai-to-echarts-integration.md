@@ -134,24 +134,8 @@ skills/ai-to-echarts/
   null 跳过、字符串修复、时间轴、combo、拒绝话术、示例全量编译、技能发现与关键词 pin。
 - `tests/test_chart_spec.py` 增加 7 个用例：横向、时间轴、散点、雷达 / 漏斗 / 仪表盘、
   柱线组合、混合系列拒绝、仪表盘值域。
-- 新增 `tests/test_latency_skill.py` 用例：确认报告的三张图由 `ai-to-echarts` 编译。
 - 全量：**242 passed**（基线：Docker 不可用时 199 passed + 12 skipped；Docker 可用后原 12 个用例执行，
   即 211 + 新增 31 = 242）。
-
-### 5.5 access-latency-report（第三点改造）
-
-`--emit spec` 不再手写三张 spec：
-
-- `build_chart_requests()` 生成 1 个饼图请求 + 2 个 combo 请求；
-- `build_chart_specs()` 用 in-process import 加载同级 `ai-to-echarts/scripts/chart.py`，
-  调 `compile_request()` 生成 spec；
-- `run_skill_script` 改为同步**全部**技能（`tools/skills.py`），保证容器内同时存在
-  `/sandbox/skills/access-latency-report/` 与 `/sandbox/skills/ai-to-echarts/`；
-- `test_agent_e2e` 在真实 Docker 容器里跑通「读技能正文 → 跑 latency 脚本 → 三张图回传」，
-  并断言两张 combo 图的 series 类型是 `["bar", "line"]`。
-
-依赖：`--emit spec` 要求两份技能安装在同一父目录；只出单文件 HTML 时用 `--emit offline`，
-不依赖 `ai-to-echarts`。
 
 ## 6. 可行性判断
 
@@ -159,7 +143,7 @@ skills/ai-to-echarts/
 |---|---|---|
 | 技术 | 可行 | Python 3.13 容器可直接跑；零依赖；9 份示例全部编译 + SSR 渲染成功 |
 | 安全 | **不降级** | 技能只写受限 spec；宿主白名单、限额、PII / 外链拦截均保留 |
-| 兼容 | 兼容 | 旧 spec 仍可用；bar+line 组合保留；access-latency-report 已改走技能且 E2E 通过 |
+| 兼容 | 兼容 | 旧 spec 仍可用；bar+line 组合保留；E2E 通过 |
 | 部署 | 无新增依赖 | 不需要 Node / npm / echarts SSR；镜像不变 |
 | 可维护 | 中等 | 规则是"移植"而非"直接引用"，上游更新需同步；已有 31 个新增测试兜底 |
 | 性能 | 可忽略 | 编译器是纯 CPU 的 JSON 校验/拼装，毫秒级；不增加模型调用轮次 |
@@ -237,7 +221,7 @@ skills/ai-to-echarts/
 | 50 类目上限 | 原有 spec 允许 500 点，新技能更严 | 时间轴放宽到 500；普通类目先聚合；错误信息给出替代方案 |
 | 图型视觉差异 | 雷达 / 漏斗 / 仪表盘是新渲染路径 | 9 份示例 SSR 渲染通过；上线前建议人工看 3 张实图 |
 | 提示词硬编码 | 系统提示写死 `ai-to-echarts` 名称 | 技能目录存在时才拼 `SKILL_RULES`；改名需同步提示词与测试 |
-| 跨技能依赖 | `access-latency-report --emit spec` 需要同级 `ai-to-echarts` | 已让 `run_skill_script` 同步全部技能；缺依赖时给出可操作报错；`offline` 模式不受影响 |
+| 跨技能依赖 | 某技能调用同级 `ai-to-echarts` 时需安装在同一父目录 | 已让 `run_skill_script` 同步全部技能；缺依赖时给出可操作报错 |
 
 ## 9. 验收与复现
 

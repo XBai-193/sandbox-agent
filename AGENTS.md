@@ -53,7 +53,6 @@ pg 用例要 `SANDBOX_AGENT_TEST_PG_DSN`，不设会自动 skip；**库名必须
 `docker compose -f docker/compose.yaml --profile db up -d --wait` 起库，宿主 5432 常被本机
 原生 PG 占用，容器固定映射到 5433；测试库先 `CREATE DATABASE sandbox_agent_test`。
 
-技能口径回归（access-latency-report）：`skills/access-latency-report/scripts/verify_baseline.py`。
 CI 见 `.github/workflows/ci.yml`，只跑 ruff 与默认用例（`-m` 那三条要外部服务）；
 AGENTS.md 的引用路径由 `tests/test_agents_md.py` 守住。
 

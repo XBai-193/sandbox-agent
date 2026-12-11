@@ -38,9 +38,9 @@ RUN_SCRIPT_DESCRIPTION = """\
 再用 `run_python` 读，而不是改脚本。
 
 约定：
-- `skill` 用技能名，`script` 只用文件名（如 `latency_report.py`），不要带目录；
+- `skill` 用技能名，`script` 只用文件名（如 `chart.py`），不要带目录；
 - `arguments` 是命令行参数串，按 shell 习惯加引号即可，例如
-  `--input /sandbox/data/ntn1.json --emit spec --spec-dir /sandbox/out`；
+  `--input /sandbox/work/request.json --out /sandbox/out`；
 - 脚本在**独立命名空间**里执行，它定义的变量不会留在内核；需要中间结果
   请让脚本写进 `/sandbox/work` 或 `/sandbox/out`；
 - 脚本的 stdout 里通常有 `SUMMARY {...}`，回答里的数字必须与它一致。
@@ -92,7 +92,7 @@ def build_skill_tools(session: Session):
 
     @tool("read_file", description=READ_FILE_DESCRIPTION)
     def read_file(
-        file_path: Annotated[str, "以 /skills/ 开头的路径，如 /skills/access-latency-report/SKILL.md"],
+        file_path: Annotated[str, "以 /skills/ 开头的路径，如 /skills/ai-to-echarts/SKILL.md"],
         limit: Annotated[int, "最多返回多少行；读技能正文请传 1000"] = 1000,
     ) -> str:
         target, error = _resolve_skill_path(file_path, root)
@@ -115,8 +115,8 @@ def build_skill_tools(session: Session):
 
     @tool("run_skill_script", description=RUN_SCRIPT_DESCRIPTION)
     def run_skill_script(
-        skill: Annotated[str, "技能名，如 access-latency-report"],
-        script: Annotated[str, "scripts/ 下的文件名，如 latency_report.py"],
+        skill: Annotated[str, "技能名，如 ai-to-echarts"],
+        script: Annotated[str, "scripts/ 下的文件名，如 chart.py"],
         arguments: Annotated[str, "命令行参数串，可留空"] = "",
     ) -> str:
         meta = get_skill(settings, skill)
@@ -138,7 +138,7 @@ def build_skill_tools(session: Session):
 
         # 池模式下一轮可能换了容器，技能文件也会随之消失；每次执行前补齐，幂等且只几十 KB。
         # 同步**全部**技能而不是只同步当前脚本：技能之间可能互相依赖（例如
-        # access-latency-report 的 --emit spec 会调用同级 ai-to-echarts 的编译器）。
+        # 某技能调用同级 ai-to-echarts 的编译器）。
         try:
             session.ensure_runtime()
             session.runtime.sync_skills(scan_skills(settings))
