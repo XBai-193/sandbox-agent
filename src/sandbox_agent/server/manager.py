@@ -250,19 +250,30 @@ class SessionManager:
         )
         return web_session
 
-    def persist(self, web_session: WebSession, *, new_messages: list[BaseMessage] | None = None) -> None:
-        """把本轮新增消息与元信息写回存储。失败只告警：不能因为落盘坏了就让这轮回答丢掉。"""
+    def persist(
+        self,
+        web_session: WebSession,
+        *,
+        new_messages: list[BaseMessage] | None = None,
+        display: str | None = None,
+    ) -> None:
+        """把本轮新增消息与元信息写回存储。失败只告警：不能因为落盘坏了就让这轮回答丢掉。
+
+        ``display`` 是回填过占位符的展示版正文（实时回答用的就是它）：挂到消息元信息上，
+        回看时优先用它，模型重读历史时仍是原文。见 ``store.with_display``。
+        """
         session = web_session.session
         try:
             previous = self._store.get_session(session.session_id)
-            title = (previous.title if previous else "") or store.title_from_history(list(new_messages or []))
+            fresh = store.with_display(list(new_messages or []), display)
+            title = (previous.title if previous else "") or store.title_from_history(fresh)
             self._store.persist(
                 session.session_id,
                 # 标题只在第一次提问时定下来，之后不再变（历史被裁剪也不会丢）
                 title=title or None,
                 turn_seq=session.turn_seq,
                 uploads=store.file_entries(session.uploads),
-                new_messages=list(new_messages or []),
+                new_messages=fresh,
             )
         except Exception:  # noqa: BLE001 - 落盘是附属动作
             logger.warning("会话 %s 状态落盘失败", session.session_id, exc_info=True)

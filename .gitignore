@@ -33,3 +33,4 @@ web/*.local
 .idea/
 .vscode/
 .DS_Store
+/.scratch/

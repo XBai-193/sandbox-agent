@@ -78,6 +78,10 @@ def build_chat_model(settings: Settings) -> Any:
         kwargs["api_key"] = api_key
     if settings.model_base_url:
         kwargs["base_url"] = settings.model_base_url
+    if settings.model_headers:
+        # 网关自定义头：有的服务（OpenCode Go）缺 x-opencode-session 直接 400，
+        # 只靠 Authorization 不够；普通 OpenAI 兼容端点不需要，留空即不发
+        kwargs["default_headers"] = dict(settings.model_headers)
 
     provider, _, name = settings.model.partition(":")
     if provider == "openai":

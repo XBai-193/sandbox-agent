@@ -90,14 +90,30 @@ class ToolStream(BaseCallbackHandler):
 
     事件带上 ``id``（LangGraph 的 run_id）：模型可能并行调用多个工具，
     只靠"最后一个运行中的步骤"匹配会串位。
+
+    只推**模型直接调用**的工具。``ch_*`` 内部还会调 MCP 原生工具
+    （``execute_sql`` / ``search_objects``），LangChain 的回调会沿父子 run 冒泡：
+    不拦住的话，前端每条 ``ch_*`` 后面都会多挂一张卡片，标题是工具名、内容是
+    网关原始 JSON（还因为不含"成功"被判成红色失败），既重复又撑爆布局。
     """
 
     def __init__(self, emit: Any) -> None:
         self._emit = emit
+        # 记录 run 树：父 run 在 _tool_runs 里说明这是工具内部发起的子调用
+        self._tool_runs: set[str] = set()
+        self._visible: set[str] = set()
+
+    def _nested(self, kwargs: dict[str, Any]) -> bool:
+        parent = kwargs.get("parent_run_id")
+        return parent is not None and str(parent) in self._tool_runs
 
     def on_tool_start(self, serialized: dict[str, Any], input_str: Any, **kwargs: Any) -> None:
         name = (serialized or {}).get("name", "tool")
         run_id = str(kwargs.get("run_id") or name)
+        self._tool_runs.add(run_id)
+        if self._nested(kwargs):
+            return
+        self._visible.add(run_id)
         # LangChain 的 input_str 是 Python repr（单引号），kwargs["inputs"] 才是干净的 dict
         args = _parse_tool_args(kwargs.get("inputs") or input_str)
         payload: dict[str, Any] = {"id": run_id, "name": name}
@@ -124,6 +140,11 @@ class ToolStream(BaseCallbackHandler):
         self._emit("tool_start", payload)
 
     def on_tool_end(self, output: Any, **kwargs: Any) -> None:
+        run_id = str(kwargs.get("run_id") or "")
+        self._tool_runs.discard(run_id)
+        if run_id not in self._visible:
+            return
+        self._visible.discard(run_id)
         text = getattr(output, "content", output)
         text = str(text or "").strip()
         summary = text.splitlines()[0] if text else "（无返回）"
@@ -706,6 +727,7 @@ def create_app(
             # 边算边推：图一落盘就能看见，不必等整轮结束
             runtime.on_artifact = lambda item: emit_artifact(item.name, item.size_bytes)
             fresh: list = []  # 本轮新增消息：落盘要用，异常分支也要能拿到
+            display = ""  # 落地版的回答正文（占位符已回填）：刷新回看要用，不能存原文
 
             def on_wait(info: WaitInfo) -> None:
                 # 池满排队：让前端知道"在等，不是卡死"
@@ -729,6 +751,7 @@ def create_app(
                     on_wait=on_wait,
                 )
                 fresh = outcome.messages
+                display = outcome.answer
                 artifacts_root = web_session.session.directory / "artifacts"
                 for path in outcome.artifacts:
                     emit_artifact(path.relative_to(artifacts_root).as_posix(), path.stat().st_size)
@@ -773,7 +796,7 @@ def create_app(
                 try:
                     web_session.touch()
                     # 历史落盘：重启后这一轮还能被回看，也能接着追问
-                    manager.persist(web_session, new_messages=fresh)
+                    manager.persist(web_session, new_messages=fresh, display=display)
                 finally:
                     # 配额与锁必须无条件释放：persist 失败也不能把会话卡在 409
                     manager.end_turn(owner)

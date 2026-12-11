@@ -175,6 +175,10 @@ matplotlib 保留给箱线图、热力图、多子图、3D 等 ECharts 表达力
 
 ## ADR-011 ClickHouse 走宿主直连，不接 MCP
 
+> **状态：已被 [ADR-026](#adr-026-clickhouse-改走-mcp-网关db-hub-mcp) 取代（2026-11）。**
+> 当时的结论仍然成立——它记录的能力差距（无流式游标、无结构化错误码、每次调用新建会话）
+> 正是新方案要付的代价；改道的原因见 ADR-026 的"背景"。
+
 **背景**：需要把 ClickHouse 作为数据分析数据源。候选：  
 (a) 接 `mcp-clickhouse`（stdio 子进程或独立 HTTP 服务）；  
 (b) 宿主侧直接用 `clickhouse-connect` 写工具。
@@ -965,6 +969,87 @@ emit("total", total)        # 宿主收到 @@EMIT@@ total<TAB>2815766
 `tests/test_file_tools.py`（工具容错与失效提示）、`tests/test_config_errors.py`
 （容器 404 不再误判）、`tests/test_server_api.py`（`/files` 的 `available`）。
 
+---
+
+## ADR-026 ClickHouse 改走 MCP 网关（db-hub-mcp）
+
+**背景**：ADR-011 留了三项"何时应该改回 MCP"的触发条件，其中两项已经成立：公司有了统一 MCP
+网关 `db-hub-mcp`（Streamable HTTP，`http://localhost:8080/mcp`，本机实测 v2.1.0），
+ClickHouse 要同时服务多个客户端；用户也明确要求"接 MCP，并且走 LangChain 的 MCP 协议"。
+同时新增需求：查询结果仍要落进 `/sandbox/data`，供容器里的 `run_python` 分析与出图。
+
+**决策**：
+
+1. **传输层用 `langchain-mcp-adapters`**（`MultiServerMCPClient`），不手写 JSON-RPC；
+   网关地址、传输方式、请求头、工具名全部走 `Settings`，默认值就是 db-hub-mcp 的形态。
+2. **工具面不变**：`ch_list_tables` / `ch_query` / `ch_export_query` 三个名字、参数名、成功文案
+   全部保留，只在内部换成"经网关取数"。事件流（`server/app.py`）、轨迹（`server/store.py`）、
+   前端标签（`ChatMessage.vue`）、提示词里的工具名因此都不用改。
+3. **外面包一层同步门面**：适配器产出的 `StructuredTool` 只有 `coroutine`（没有 `func`），
+   而 `langchain_core` 在 `func` 为空时 `_run()` 直接抛 `NotImplementedError`；本项目轮次执行
+   是同步的（`runner.py` 的 `agent.invoke`，Web 下在后台线程里，ADR-023）。门面里的 `run_sync`
+   负责桥接：调用线程没有事件循环时用 `asyncio.run`，已有循环就换线程跑。
+4. **只读边界从服务端移到宿主**：db-hub 的 `execute_sql` 标注 `destructiveHint=true`，
+   没有 `readonly=1` 可依赖。`guard.py` 因此升级为唯一只读边界：`SELECT`/`WITH`/`DESCRIBE`/
+   `EXPLAIN`/`SHOW`/`EXISTS` 白名单、**单语句校验**（网关支持 `;` 分隔多语句）、禁
+   `SETTINGS`/`INTO OUTFILE`/`FORMAT`/外部表函数（`file()`/`url()`/`remote()` 等），
+   匹配前先对字符串字面量与注释做掩码。
+5. **大数据导出改分页**：MCP 没有流式游标，只返回 JSON 文本。导出流程改为
+   `EXPLAIN ESTIMATE`（元数据预估，先拒绝超大查询）→ `count()`（精确计数）→
+   `DESCRIBE (<sql>)`（取列类型）→ `LIMIT/OFFSET` 逐页取（`CH_EXPORT_PAGE_ROWS`，默认 5 万）
+   → 按 ClickHouse 类型还原 dtype → `parquet(zstd)`。类型还原是必须的：JSON 把 `Decimal`
+   写成字符串（实测 `"sales_amount": "812.71"`），不还原的话导出的 parquet 数值列全是字符串；
+   反过来 `String` 类型的编号列（如 `device_id`）必须保持字符串，不能被 `to_numeric` 吞掉。
+6. **绕过系统代理的正规入口**：`StreamableHttpConnection` 支持 `httpx_client_factory`，
+   工厂里返回 `httpx.AsyncClient(trust_env=False)`，避免本机/内网网关被 `HTTP_PROXY` 劫持；
+   需要走代理时打开 `SANDBOX_AGENT_CH_MCP_TRUST_ENV`。
+
+**依据（实测，不是推测）**：
+
+- 网关 v2.1.0 暴露 2 个工具：`execute_sql(sql)` 与 `search_objects(object_type, pattern,
+  schema, table, detail_level, limit)`；`DESCRIBE (...)` 与 `EXPLAIN ESTIMATE ...` 都能通过
+  `execute_sql` 执行，所以类型还原与"拉数前预估"仍然做得到。
+- 适配器版本 0.3.2 的 `get_tools()` 是 keyword-only（`get_tools(server_name=...)`），
+  写成位置参数会在真实调用时报 `TypeError`；`transport` 三种写法
+  （`streamable-http` / `streamable_http` / `http`）都被接受。
+- `MultiServerMCPClient` 每次工具调用都会新建一个 MCP session（源码注释
+  "A new session will be created for each tool call"）：一次 100 行导出共 6 次调用
+  （estimate + count + describe + 3 页）耗时 8.3 s，≈1.4 s/次。
+- 导出链路实测：100 行 → parquet 5,110 字节；`order_month`→`datetime64[ns]`、
+  `order_cnt`→`Int64`、`sales_amount`/`profit`→`float64`、`region` 保持字符串。
+- 写/多语句在宿主就被拒，网关根本没收到调用（`tests/test_clickhouse_tools.py`）。
+
+**代价**：
+
+- 每次 `ch_*` 调用多一次会话握手（≈1.4 s），`ch_query` 从"直连几十毫秒"变成秒级；
+- 只读不再由数据库服务端强制，必须靠宿主校验 + **网关侧只读账号**两层兜底；
+- 大导出没有流式游标，只能分页，总耗时受往返次数限制；页大小成为新的可调项；
+- 多一个进程与端口（8080）、多一层错误间接（ClickHouse `Code:` 文本 + 网关 `code`）；
+- 依赖 +2（`langchain-mcp-adapters` / `mcp`），`clickhouse-connect` 与其附带依赖移除。
+
+**否决**：
+
+- 手写 httpx + JSON-RPC 客户端：用户明确要求走 LangChain 的 MCP 协议；SSE 解析、重连、
+  会话生命周期都要自己维护。
+- 把适配器原生工具直接挂给模型：同步 `agent.invoke` 必崩（见决策 3）。
+- 继续一次性全量查询再导 parquet：几十万行会先在网关进程里物化成 JSON 字符串。
+- 保留直连作为并行取数路径：两套配置、两套限额、两套错误翻译，维护成本翻倍，
+  也违背 ADR-003 的工具预算。
+
+**何时应该回退**（留档）：
+
+- 网关成为延迟瓶颈，且没有连接复用方案（例如需要每轮几十次查询）；
+- 有"只读必须由数据库服务端强制"的合规要求，而网关侧无法提供只读账号；
+- 需要流式/列式大结果——MCP 协议本身不支持，那时应回到 driver 直连。
+
+**验证**：`tests/test_mcp_gateway.py`（`run_sync` 两分支、工具发现缓存、错误归类、连接参数与
+代理开关）、`tests/test_mcp_export.py`（分页 + dtype 还原 + 三种限额拒绝 + 半成品清理）、
+`tests/test_clickhouse_guard.py`（单语句、`SETTINGS`、外部表函数、字面量掩码）、
+`tests/test_clickhouse_tools.py`（三工具契约、类型还原、导出登记、写拒绝）、
+`tests/test_mcp_live.py`（`-m mcp`，真实网关端到端）。
+
+---
+
 ## ADR-027 容器以非 root 用户运行：覆盖 llm-sandbox 的 user，移除 DAC_OVERRIDE
 
 **背景**：镜像 `docker/Dockerfile` 里已经 `useradd` 了 uid 1000 的 `sandbox` 并 `USER sandbox`，
@@ -1602,3 +1687,41 @@ stdin 流、分块写 `cat > path` 可以 0.27s 写 5MB；`exec_start` 非 socke
   被拒（`must be superuser`）。
 - `tests/test_pool_integration.py::test_container_security_posture` 通过（`-m sandbox`，
   该文件 9 passed）。
+
+---
+
+## ADR-037 回看用"展示版正文"：占位符回填结果另存元信息，正文保持原文
+
+### 背景
+
+2026-11-30 实测事故（会话 `20261130-224421-75e4`）：回答里写着「总额 [[total]] 元」，
+实时 SSE 发出去的是回填过的「2,815,766 元」，但刷新后满屏 `[[total]]`。原因是回填只发生在
+`runner.execute_turn` 的内存里，落盘的是模型原始消息；而 `session.runtime.emits` 每轮清空，
+刷新时**没有任何地方**能再解析这些名字，只能原样显示。
+
+### 决策
+
+1. **展示版正文挂在消息元信息上**：`store.with_display(messages, text)` 把回填后的文本写进
+   本轮最后一条有正文的 AI 消息的 `additional_kwargs["display_content"]`，`content` 不动。
+   随 `messages_to_dict`/`messages_from_dict` 一起落盘，file/PG 两种后端都天然支持。
+2. **回看优先、上下文不回退**：`store.transcript` 渲染时优先取 `display_content`，模型重读
+   历史仍看到 `[[名字]]`（占位符只在产生它的那一轮有意义）。
+3. **由 app 层传值**：`manager.persist(..., display=outcome.answer)`，`app.post_message`
+   在 `execute_turn` 之后取 `outcome.answer`（含返工/续写/截断提示后的最终正文）。
+
+### 代价
+
+- 历史里多存一份回答正文（约占回答长度）；同文本时不写，避免无意义重复。
+- **修复前的旧会话没有这份元信息**，刷新仍是占位符，只能重跑该轮或人工修数据（未做自动回填，
+  见否决）。新增落盘之后才有展示版。
+- 依赖 `additional_kwargs` 在序列化后保留；`langchain_openai` 不会把未知键发给模型（已验证）。
+
+### 否决
+
+- **直接把 `content` 改写成数字**：模型下一轮重读历史会以为这些数是自己写的，接管后继续手写
+  数字，ADR-018 的"值由代码算出、模型只起名字"就断了；改历史等于篡改上下文。
+- **读取时按 trace 的 answer 反查回填**：trace 可能不落本地（`trace_backend=pg`），且两轮结构
+  相同的回答（只有数字不同）骨架一样、无法唯一对应，误配会把别的轮的数字贴上来。
+- **存成 state 顶层字段**：file 后端每次 `append_state` 会整份重写并重新 `dump_history`，
+  顶层字段保不住；挂在消息上才能跟着消息一起走。
+

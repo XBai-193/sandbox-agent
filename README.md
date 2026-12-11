@@ -405,6 +405,8 @@ sandbox-agent-web --port 8000      # 启动时自动建表（pg_setup_on_start�
 
 - **上下文与全量历史分账**：模型只看到最近 `HISTORY_TURNS` 轮（thread 里被 `RemoveMessage` 裁掉），
   回看永远读全量。合并任何一侧都会出问题（回看变短 / token 爆掉）。
+- **回看用展示版正文**：回答落盘时另存一份回填过 `[[名字]]` 的文本
+  （`additional_kwargs.display_content`），实时与刷新看到的都是它；模型上下文里仍是原文（ADR-037）。
 - **老会话首次提问才播种**：`workspace/` 的历史在第一次对话时灌进 thread，不做批量迁移。
 - **删会话**会同时清 `sessions`（级联子表）与 checkpointer 的 thread；产物目录随后删。
 - 一次性回填：
@@ -942,63 +944,94 @@ run_skill_script(
 
 ---
 
-## 15. ClickHouse 数据源
+## 15. ClickHouse 数据源（经 db-hub-mcp）
 
-把 ClickHouse 接成第二个数据来源。**不接 MCP**——理由见 [ADR-011](docs/adr.md)，简单说：  
-MCP 的 4 个工具都是 `system.*` 查询（自己写约 30 行 SQL），却拿不到 driver 的  
-`query_df_stream` 分块读、`exc.code` 结构化错误码，还要多一个进程与端口冲突。
+把 ClickHouse 接成第二个数据来源，取数走 **MCP 网关** `db-hub-mcp`：宿主用 LangChain 官方适配器
+（`langchain-mcp-adapters` 的 `MultiServerMCPClient`）发现并调用网关暴露的 `execute_sql` /
+`search_objects`，模型侧仍是原来那三个 `ch_*` 工具。为什么从 ADR-011 的"宿主直连"改成 MCP、
+换来的代价是什么，见 [ADR-026](docs/adr.md)。
+
+一个必须知道的实现细节：适配器产出的工具**只有异步入口**（`coroutine`，没有 `func`），而本项目
+轮次执行是同步的（ADR-023），所以外面包了一层同步门面；网关调用跑在调用线程里，每轮几次查询的
+握手开销可以忽略。
 
 ### 15.1 开启
 
-```bash
-# .env
-SANDBOX_AGENT_CH_ENABLED=1
-SANDBOX_AGENT_CH_HOST=172.16.6.253
-SANDBOX_AGENT_CH_PORT=8123          # HTTP 接口端口；9000/9440 是原生协议，不能用
-SANDBOX_AGENT_CH_USER=default
-SANDBOX_AGENT_CH_PASSWORD=
+先确保网关在跑（下面是 db-hub-mcp 的默认形态）：
+
+```json
+{
+  "name": "db-hub-mcp",
+  "transport": "streamable-http",
+  "url": "http://localhost:8080/mcp",
+  "headers": {},
+  "authMode": "none"
+}
 ```
 
-已设过 `CLICKHOUSE_HOST` 这类裸变量的话，`SANDBOX_AGENT_CH_*` 留空即可沿用。
+然后在 `.env` 里打开：
 
-**不开启时工具数仍是 3 个**（`list_data_files` / `inspect_data_file` / `run_python`），  
-不会因为没配数据库而多出三个必失败的工具。
+```bash
+SANDBOX_AGENT_CH_ENABLED=1
+SANDBOX_AGENT_CH_MCP_URL=http://localhost:8080/mcp
+# SANDBOX_AGENT_CH_MCP_HEADERS={"Authorization":"Bearer ..."}   # 网关要鉴权时
+# SANDBOX_AGENT_CH_MCP_TRUST_ENV=1                              # 只有需要走系统代理时
+```
+
+网关的工具名与默认一致（`execute_sql` / `search_objects`）就不用配
+`SANDBOX_AGENT_CH_MCP_TOOL_QUERY` / `..._OBJECTS`；换网关只改这两个名字即可。
+
+**不开启时工具数是 5 个**（`run_python` / `list_data_files` / `inspect_data_file` / `read_file` /
+`run_skill_script`），不会因为没配数据库而多出三个必失败的工具；开启后追加 `ch_*` 三个并排在尾部。
 
 ### 15.2 三个工具
 
-| 工具                           | 用途                           | 限额              |
-| ---------------------------- | ---------------------------- | --------------- |
-| `ch_list_tables(database)`   | 看表名、引擎、行数、列名与类型              | 200 表           |
-| `ch_query(sql)`              | 即席只读查询，返回文本表格                | 200 行 / 6000 字符 |
-| `ch_export_query(sql, name)` | 导出 parquet 到 `/sandbox/data` | 100 万行 / 50 MB  |
+| 工具                                        | 用途                                     | 限额              |
+| ----------------------------------------- | -------------------------------------- | --------------- |
+| `ch_list_tables(database="", table="%")`  | 不传库名先列可用库；传库名列表、行数、注释与列类型              | 200 表           |
+| `ch_query(sql, purpose="")`               | 即席只读查询，返回文本表格                          | 200 行 / 6000 字符 |
+| `ch_export_query(sql, name="export.parquet")` | 分页导出 parquet 到 `/sandbox/data`           | 100 万行 / 50 MB  |
 
-分工很硬：**聚合与排名走 `ch_query`，明细与出图走 `ch_export_query`**。  
+分工很硬：**聚合与排名走 `ch_query`，明细与出图走 `ch_export_query`**。
 把几万行塞进 `ch_query` 只会被截断，据此算总计必然错——截断文案会直接告诉模型这一点。
 
 ### 15.3 三层限额怎么配合
 
-| 层     | 机制                                                        | 作用                                |
-| ----- | --------------------------------------------------------- | --------------------------------- |
-| SQL 层 | `cap_sql()` 把 `SELECT` 包成 `SELECT * FROM (...) LIMIT n+1` | **唯一可靠**的行数控制                     |
-| 客户端   | `query_limit=n`                                           | 兜底；**实测只对没有 LIMIT 的查询生效**，不能当唯一防线 |
-| 渲染层   | 字符数截断                                                     | 宽表 / 长文本的最后一道                     |
+| 层    | 机制                                                             | 作用                              |
+| ---- | -------------------------------------------------------------- | ------------------------------- |
+| SQL 层 | `cap_sql()` 把 `SELECT` / `WITH` 包成 `SELECT * FROM (...) LIMIT n+1` | **唯一可靠**的行数控制                   |
+| 导出层  | `EXPLAIN ESTIMATE` 预估 → `count()` 精确计数 → 按 `CH_EXPORT_PAGE_ROWS` 分页 | 超限在拉数之前拒绝；分页控制单次 JSON 体积与内存峰值    |
+| 渲染层  | 字符数截断                                                          | 宽表 / 长文本的最后一道                   |
 
 多取 1 行是有意的：用来判断"还有更多"，从而明确告诉模型结果被截断了。
+导出的 `DESCRIBE` 列类型用来把 JSON 里的字符串还原成数值/时间（见 15.5），`String` 类型的编号列不会被误转成数字。
 
 ### 15.4 只读与安全
 
-- `settings={"readonly": 1}` 由 **ClickHouse 服务端强制**，写与 DDL 直接返回 code 164；
-- 导出前先 `EXPLAIN ESTIMATE` 预估，超限拒绝，不会先拉全量再报错；
-- 容器内 `import clickhouse_connect` 会被静态审查拦下，并提示改用 `ch_export_query`；
-- 错误信息用 `show_clickhouse_errors="scrub"`，去掉 host/URL 但保留错误码。
+直连时代的"服务端 `readonly=1`"没有了：db-hub 的 `execute_sql` 标着 `destructiveHint=true`，
+**只读边界落在宿主** `guard.py`：
+
+- 只放行 `SELECT` / `WITH` / `DESCRIBE` / `EXPLAIN` / `SHOW` / `EXISTS`，写与 DDL 直接拒绝；
+- 单语句校验：`SELECT 1; DROP TABLE t` 这种多语句一律拒绝（网关支持 `;` 分隔多语句，不能指望它）；
+- 禁 `SETTINGS ...`（防止覆盖 `max_execution_time` / 内存限额）、禁 `INTO OUTFILE`、禁 `FORMAT`、
+  禁 `file()` / `url()` / `remote()` / `mysql()` 等外部表函数；
+- 字符串字面量与注释里的关键字、分号不误判（匹配前先做掩码）；
+- 网关侧仍建议用只读账号兜底——宿主校验管不住"网关自己决定执行什么"的未来版本。
+
+容器里没有数据库驱动、也没有网络：`import clickhouse_connect` 一类的代码会被静态审查拦下，
+并提示改用 `ch_export_query`。错误信息保留 ClickHouse 错误码与网关 `code`，URL 里的凭据会脱敏。
 
 ### 15.5 实测数据
 
-| 场景               | 结果                                           |
-| ---------------- | -------------------------------------------- |
-| 76,770 行 × 4 列导出 | 240 ms，261 KB parquet，`pd.read_parquet` 类型正确 |
-| 事件聚合（TOP 5）      | 模型一次 `ch_query` 命中，数字与手工核对一致                 |
-| 导出 → 沙箱分析 → 出图   | 5 次工具调用，36.6s，模型自行发现"80 天空白"的口径问题            |
+网关 = `DBHub MCP Server` v2.1.0，库 = `default.demo_dim5_100`（100 行 × 8 列）。
+
+| 场景                       | 结果                                                                                                        |
+| ------------------------ | --------------------------------------------------------------------------------------------------------- |
+| `tools/list`             | 2 个工具：`execute_sql` / `search_objects`                                                                     |
+| `ch_query` 聚合            | 一次命中；`Decimal` 在 JSON 里是字符串（`"812.71"`），按 `DESCRIBE` 类型还原后参与计算                                             |
+| 导出 100 行 → parquet        | 5,110 字节；`order_month`→`datetime64[ns]`、`order_cnt`→`Int64`、`sales_amount`/`profit`→`float64`、`region` 保持字符串 |
+| 一次导出的网关开销                | 6 次 MCP 调用（estimate + count + describe + 3 页）约 8.3 s，≈1.4 s/次——适配器每次调用都新建 session（ADR-026 记录的代价）      |
+| 写 / 多语句 / `SETTINGS` 尝试  | 全部在宿主被拒，网关未收到调用                                                                                           |
 
 ---
 

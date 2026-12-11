@@ -25,6 +25,9 @@ logger = logging.getLogger(__name__)
 
 STATE_NAME = "state.json"
 TRACE_NAME = "trace.jsonl"
+# 展示版正文挂在消息元信息里：content 仍旧是模型写的那份（含 [[名字]]），
+# 回看时用这份回填过数字的（原因见 with_display）
+DISPLAY_KEY = "display_content"
 
 # 工具参数预览上限：历史里的 code 可能很长，回看时只需要看个大概
 _ARGS_PREVIEW = 4000
@@ -209,6 +212,40 @@ def file_entries(uploads: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def with_display(messages: list[BaseMessage], text: str | None) -> list[BaseMessage]:
+    """给本轮最后一条有正文的 AI 消息挂上"展示版正文"（``[[名字]]`` 已回填）。
+
+    只挂元信息、**不改 content**：占位符只在产生它的那一轮有意义（``emits`` 每轮清空），
+    模型重读历史时看到原文即可；把正文改写成数字反而会让它以为那些数是自己写的，
+    下一轮继续用（ADR-018 的"值由代码算出"就断了）。
+
+    没有正文、或展示文本与原文一致（没有占位符可换）时不挂，避免历史里多存一份重复文本。
+    """
+    if not text:
+        return messages
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if getattr(message, "type", "") != "ai":
+            continue
+        content = normalize_content(message.content).strip()
+        if not content:
+            continue
+        if text.strip() == content:
+            return messages
+        # model_copy 而不是就地改：调用方手里的消息可能还被 checkpointer / 别的落盘点引用
+        patched = list(messages)
+        patched[index] = message.model_copy(
+            update={
+                "additional_kwargs": {
+                    **(getattr(message, "additional_kwargs", None) or {}),
+                    DISPLAY_KEY: text,
+                }
+            }
+        )
+        return patched
+    return messages
+
+
 def append_state(
     directory: Path,
     *,
@@ -264,6 +301,10 @@ def transcript(messages: list[BaseMessage]) -> list[dict[str, Any]]:
             for call in getattr(message, "tool_calls", None) or []:
                 steps.append(_step(call, len(steps)))
             text = normalize_content(message.content).strip()
+            # 回填过占位符的展示版正文优先：实时回答显示的就是这份，刷新不该变回 [[名字]]
+            display = str((getattr(message, "additional_kwargs", None) or {}).get(DISPLAY_KEY) or "")
+            if display.strip():
+                text = display.strip()
             if text:
                 out.append(
                     {

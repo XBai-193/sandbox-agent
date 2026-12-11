@@ -1,9 +1,12 @@
 """SQL 限额与结果渲染：纯函数，无 IO，方便单测。
 
-这里的 ``cap_sql`` 是**唯一可靠**的行数控制手段。
-实测 clickhouse-connect 的 ``query_limit`` 参数只对"没有自带 LIMIT"的查询生效
-（``SELECT ... LIMIT 1000`` 配 ``query_limit=5`` 仍返回 1000 行），
-所以不能依赖它兜底——必须自己包一层 LIMIT。
+这里的 ``cap_sql`` 是**唯一可靠**的行数控制手段（网关没有 ``query_limit`` 这类兜底），
+而 :func:`ensure_single_statement` 是**唯一**的语句数控制手段：
+db-hub 的 ``execute_sql`` 支持 ``;`` 分隔的多语句，只看首关键字会让
+``SELECT 1; DROP TABLE x`` 直接通过——所有入口都必须先过这一关。
+
+再强调一次（ADR-004）：这不是安全边界，只是把明显危险的写法挡在网关之前。
+真正的隔离在容器；数据库侧的只读应由网关使用只读账号兜底。
 """
 
 from __future__ import annotations
@@ -11,13 +14,26 @@ from __future__ import annotations
 import re
 from typing import Any
 
-# 这些语句不返回数据集，包 LIMIT 反而会语法错
-PASSTHROUGH_KEYWORDS = ("describe", "desc", "explain", "show", "exists", "use", "set")
+# 这些语句不返回数据集，包 LIMIT 反而会语法错。
+# 刻意不含 use / set：前者能改默认库、后者能覆盖服务端限额，没有放行的必要
+PASSTHROUGH_KEYWORDS = ("describe", "desc", "explain", "show", "exists")
 
-# 这些写法能绕过行数控制或把结果写到库端，直接拒绝
+# 这些写法能绕过行数控制、把结果写到库端，或从网关宿主读/连外部资源，直接拒绝
 FORBIDDEN_PATTERNS = (
     (re.compile(r"\binto\s+outfile\b", re.IGNORECASE), "INTO OUTFILE 会把结果写到服务端文件，不允许"),
     (re.compile(r"\bformat\s+\w+", re.IGNORECASE), "FORMAT 子句会改变返回形态，无法做行数控制，请去掉"),
+    (
+        re.compile(r"\bsettings\b", re.IGNORECASE),
+        "SETTINGS 子句能覆盖服务端限额（如 max_execution_time / max_memory_usage），不允许",
+    ),
+    (
+        re.compile(
+            r"\b(?:file|url|remote|remotesecure|mysql|postgresql|jdbc|odbc|s3|hdfs|"
+            r"azureblobstorage|gcs)\s*\(",
+            re.IGNORECASE,
+        ),
+        "外部表函数（file/url/remote/s3/…）会从网关宿主读文件或发起网络请求，不允许",
+    ),
 )
 
 MAX_COLUMNS = 20
@@ -53,6 +69,73 @@ def first_keyword(sql: str) -> str:
     return match.group(0).lower() if match else ""
 
 
+def _mask(sql: str) -> str:
+    """把注释与字符串/标识符字面量抹成空格，供关键字与分号扫描。
+
+    只用于分析，执行/包裹的永远是原 SQL：否则 ``WHERE note = 'a;b'`` 会被当成两条语句。
+    """
+    out: list[str] = []
+    index = 0
+    length = len(sql)
+    while index < length:
+        char = sql[index]
+        if char in ("'", '"', "`"):
+            quote = char
+            out.append(" ")
+            index += 1
+            while index < length:
+                current = sql[index]
+                if current == "\\" and quote != "`":
+                    index += 2
+                    continue
+                if current == quote:
+                    if index + 1 < length and sql[index + 1] == quote:
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            continue
+        if char == "-" and sql.startswith("--", index):
+            newline = sql.find("\n", index)
+            index = length if newline < 0 else newline + 1
+            out.append(" ")
+            continue
+        if char == "/" and sql.startswith("/*", index):
+            end = sql.find("*/", index + 2)
+            index = length if end < 0 else end + 2
+            out.append(" ")
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def ensure_single_statement(sql: str) -> str:
+    """只允许一条语句，返回原 SQL（便于链式调用）。
+
+    为什么必须做：db-hub 的 ``execute_sql`` 会把 ``;`` 分隔的语句全部执行，
+    而 guard 只检查首个关键字——``SELECT 1; DROP TABLE x`` 会原样通过。
+    """
+    masked = _mask(sql)
+    body = masked.rstrip()
+    while body.endswith(";"):
+        body = body[:-1].rstrip()
+    if ";" in body:
+        raise SqlRejected(
+            "只允许一条 SQL 语句（检测到语句分隔符 `;`）。"
+            "本工具一次只执行一条查询；DDL/DML 与多语句一律拒绝。"
+        )
+    return sql
+
+
+def _check_forbidden(sql: str) -> None:
+    masked = _mask(sql)
+    for pattern, reason in FORBIDDEN_PATTERNS:
+        if pattern.search(masked):
+            raise SqlRejected(reason)
+
+
 def _strip_trailing(sql: str) -> str:
     """去掉尾部空白与分号（包进子查询时必须去掉）。"""
     text = sql.rstrip()
@@ -71,9 +154,8 @@ def cap_sql(sql: str, limit: int) -> tuple[str, bool]:
     if not sql or not sql.strip():
         raise SqlRejected("SQL 为空")
 
-    for pattern, reason in FORBIDDEN_PATTERNS:
-        if pattern.search(sql):
-            raise SqlRejected(reason)
+    ensure_single_statement(sql)
+    _check_forbidden(sql)
 
     keyword = first_keyword(sql)
     if keyword in PASSTHROUGH_KEYWORDS:
@@ -93,9 +175,8 @@ def validate_export_sql(sql: str) -> str:
     if not sql or not sql.strip():
         raise SqlRejected("SQL 为空")
 
-    for pattern, reason in FORBIDDEN_PATTERNS:
-        if pattern.search(sql):
-            raise SqlRejected(reason)
+    ensure_single_statement(sql)
+    _check_forbidden(sql)
 
     keyword = first_keyword(sql)
     if keyword not in {"select", "with"}:

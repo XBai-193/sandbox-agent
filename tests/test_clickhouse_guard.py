@@ -156,3 +156,77 @@ def test_empty_result_explains() -> None:
         tool="ch_query", elapsed_ms=1, columns=["a"], rows=[], max_rows=200, max_chars=6000
     )
     assert "空结果" in text
+
+
+# ---------- 多语句：网关会把 `;` 分隔的语句全部执行，必须只放一条 ----------
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 1; DROP TABLE t",
+        "SELECT 1;SELECT 2",
+        "SELECT 1 ; DROP TABLE t ;",
+        "SELECT * FROM t WHERE a = 1; SELECT * FROM secret",
+    ],
+)
+def test_multiple_statements_rejected(sql: str) -> None:
+    with pytest.raises(SqlRejected, match="只允许一条"):
+        cap_sql(sql, 10)
+    with pytest.raises(SqlRejected, match="只允许一条"):
+        validate_export_sql(sql)
+
+
+def test_semicolon_inside_literal_is_not_a_separator() -> None:
+    sql, wrapped = cap_sql("SELECT 'a;b' AS note FROM t", 10)
+    assert wrapped is True
+    assert "'a;b'" in sql
+
+
+def test_semicolon_inside_comment_is_not_a_separator() -> None:
+    sql, wrapped = cap_sql("-- 说明; 这里只是注释\nSELECT 1", 10)
+    assert wrapped is True
+    assert "LIMIT 11" in sql
+
+
+def test_trailing_semicolons_are_tolerated() -> None:
+    sql, wrapped = cap_sql("SELECT 1;;", 10)
+    assert wrapped is True
+    assert ";)" not in sql
+
+
+# ---------- 相对 db-hub-mcp 新增的拦截 ----------
+
+
+def test_settings_clause_rejected() -> None:
+    """SETTINGS 能覆盖 max_execution_time / max_memory_usage，等于绕过网关侧限额。"""
+    with pytest.raises(SqlRejected, match="SETTINGS"):
+        cap_sql("SELECT * FROM t SETTINGS max_execution_time = 0", 10)
+
+
+def test_sql_settings_word_inside_literal_is_allowed() -> None:
+    sql, _ = cap_sql("SELECT 'settings' AS note", 10)
+    assert "settings" in sql
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM file('/etc/passwd', 'CSV')",
+        "SELECT * FROM url('http://169.254.169.254/', 'CSV')",
+        "SELECT * FROM remote('other:9000', 'db.t')",
+        "SELECT * FROM s3('https://bucket/x')",
+        "SELECT * FROM mysql('host:3306', 'db', 't', 'u', 'p')",
+    ],
+)
+def test_external_table_functions_rejected(sql: str) -> None:
+    with pytest.raises(SqlRejected, match="外部表函数"):
+        cap_sql(sql, 10)
+
+
+@pytest.mark.parametrize("sql", ["USE other_db", "SET max_threads = 1"])
+def test_use_and_set_are_no_longer_passthrough(sql: str) -> None:
+    """放行 USE/SET 会让模型改默认库或覆盖限额；直接按非查询语句拒绝。"""
+    with pytest.raises(SqlRejected):
+        cap_sql(sql, 10)
+

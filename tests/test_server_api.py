@@ -361,6 +361,41 @@ def test_session_list_and_transcript(client: TestClient, settings: Settings) -> 
     assert transcript["messages"][1]["content"].startswith("华东 300")
 
 
+def test_transcript_shows_backfilled_answer_after_refresh(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """刷新回看不能退回占位符：实时发给前端的是回填过的正文，落盘也得记这份。
+
+    真实事故（m00003）：回答里写「总额 [[total]] 元。」，只在 SSE 前被回填成数字，
+    存进历史的仍是原文，于是刷新一下就满屏 ``[[total]]``。这里把 ``execute_turn``
+    换成脚本化的结果，只验"宿主把展示版正文交给了存储"这一段，不用起容器。
+    """
+    from sandbox_agent.runner import TurnOutcome
+    from sandbox_agent.server import app as app_module
+
+    raw = [HumanMessage(content="总额多少？"), AIMessage(content="总额 [[total]] 元。")]
+    monkeypatch.setattr(
+        app_module,
+        "execute_turn",
+        lambda *args, **kwargs: TurnOutcome(
+            answer="总额 2,815,766 元。", executions=1, elapsed_s=0.1, messages=raw
+        ),
+    )
+
+    session_id = client.post("/api/sessions").json()["id"]
+    with client.stream(
+        "POST", f"/api/sessions/{session_id}/messages", json={"content": "总额多少？"}
+    ) as response:
+        events = _parse_sse(response.iter_lines())
+    live = next(data for name, data in events if name == "message")
+    assert live["content"] == "总额 2,815,766 元。"
+
+    transcript = client.get(f"/api/sessions/{session_id}/transcript").json()["messages"]
+    answer = [item for item in transcript if item["role"] == "assistant"][-1]["content"]
+    assert "[[total]]" not in answer
+    assert "2,815,766" in answer
+
+
 def test_open_restores_files_and_history(client: TestClient, settings: Settings) -> None:
     """重启后打开旧会话：上传清单与历史都要回来，而不是开一个空壳。"""
     session_id = "20260101-120000-ab12"

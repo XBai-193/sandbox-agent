@@ -19,7 +19,8 @@ dependencies = [
     "fastapi>=0.115,<1.0",
     "uvicorn[standard]>=0.32,<1.0",
     "python-multipart>=0.0.12,<1.0",
-    "clickhouse-connect>=1.11,<2.0",
+    "langchain-mcp-adapters>=0.3.2,<0.4.0",
+    "httpx>=0.28,<1.0",
     "pyarrow>=18.0",
     "deepagents>=0.7.30,<0.8.0",
     "langgraph>=1.2,<2.0",
@@ -54,6 +55,7 @@ testpaths = ["tests"]
 markers = [
     "sandbox: requires a running Docker daemon",
     "pg: requires a running PostgreSQL (SANDBOX_AGENT_TEST_PG_DSN)",
+    "mcp: requires a running db-hub-mcp gateway (SANDBOX_AGENT_MCP_LIVE=1)",
 ]
 
 [build-system]

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from sandbox_agent.config import Settings
 from sandbox_agent.runner import execute_turn
 from sandbox_agent.sandbox.runtime import EMIT_PREFIX, ExecResult, parse_emits
+from sandbox_agent.server import store
 from sandbox_agent.tools.execute import render_result
 from sandbox_agent.verify import resolve_refs
 from tests.fakes import ThreadedFakeAgent, fake_session
@@ -306,3 +307,26 @@ def test_resolve_scales_ratio_when_ref_is_followed_by_percent() -> None:
 def test_resolve_keeps_small_decimal_without_percent() -> None:
     report = resolve_refs("系数 [[k]]", {"k": 0.352})
     assert report.text == "系数 0.352"
+
+
+# ---------------------------------------------------------------- 刷新回看
+
+
+def test_outcome_display_patch_lands_on_the_final_answer(settings: Settings, tmp_path: Path) -> None:
+    """回填后的正文要挂到本轮最后一条回答上：挂错位置，回看就会显示别的消息的数字。"""
+    from langchain_core.messages import AIMessage
+
+    session = _session(settings, tmp_path)
+    agent = _SeqAgent(
+        [[_ai_call(), _tool_msg(), AIMessage(content="总额 [[total]] 元。")]],
+        runtime=session.runtime,
+        emits={"total": 2815766},
+    )
+
+    outcome = execute_turn(session, agent, "总额多少？")
+
+    assert outcome.answer == "总额 2,815,766 元。"
+    rendered = store.transcript(store.with_display(outcome.messages, outcome.answer))
+    assert rendered[-1]["content"] == "总额 2,815,766 元。"
+    # 原文保持模型写的那份：下轮它看到占位符，才知道还得登记取值（ADR-018）
+    assert outcome.messages[-1].content == "总额 [[total]] 元。"

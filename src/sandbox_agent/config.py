@@ -45,6 +45,14 @@ class Settings(BaseSettings):
         description="OpenAI 兼容网关地址；使用自建/第三方网关时填写",
     )
     model_api_key: SecretStr | None = Field(default=None, description="模型 API Key")
+    model_headers: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "额外请求头（JSON 对象），如 {\"x-opencode-session\": \"sandbox-agent\"}。"
+            "部分网关靠自定义头做路由、缓存与计费，缺了直接 400；"
+            "留空 = 只发 SDK 默认头"
+        ),
+    )
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     stream: bool = Field(
         default=True,
@@ -197,25 +205,53 @@ class Settings(BaseSettings):
         default=2, ge=1, le=8, description="每轮提问最多自动 pin 几个技能（关键词命中的确定性兜底）"
     )
 
-    # ---------- ClickHouse 数据源 ----------
+    # ---------- ClickHouse 数据源（经 db-hub-mcp 网关，ADR-026） ----------
     ch_enabled: bool = Field(
         default=False,
-        description="启用 ClickHouse 数据源（会多注册 3 个 ch_* 工具）。不配就会话只有 3 个工具",
+        description="启用数据库数据源（会多注册 3 个 ch_* 工具）。不配就会话只有 5 个工具",
     )
-    ch_host: str | None = Field(default=None, description="留空则回落 CLICKHOUSE_HOST")
-    ch_port: int | None = Field(default=None, ge=1, le=65535, description="HTTP 接口端口，留空回落 8123/8443")
-    ch_user: str | None = Field(default=None, description="留空则回落 CLICKHOUSE_USER 或 default")
-    ch_password: str | None = Field(default=None, description="留空则回落 CLICKHOUSE_PASSWORD；空密码也有效")
-    ch_database: str | None = Field(default=None, description="默认库，留空回落 CLICKHOUSE_DATABASE 或 default")
-    ch_secure: bool = Field(default=False, description="走 HTTPS（对应 8443 端口）")
-    ch_verify: bool = Field(default=True, description="校验 TLS 证书")
-    ch_connect_timeout_s: int = Field(default=10, ge=1, le=120)
-    ch_query_timeout_s: int = Field(default=30, ge=1, le=600, description="单条查询的服务端执行上限（秒）")
+    ch_mcp_url: str = Field(
+        default="http://localhost:8080/mcp",
+        description="db-hub-mcp 的 Streamable HTTP 端点",
+    )
+    ch_mcp_transport: Literal["streamable-http", "streamable_http", "http"] = Field(
+        default="streamable-http",
+        description="MCP 传输方式；适配器三种写法都认，这里限制成 HTTP 系列避免误配",
+    )
+    ch_mcp_server: str = Field(
+        default="db-hub-mcp",
+        description="MCP 连接名（MultiServerMCPClient 的 connections key，多网关时用于区分）",
+    )
+    ch_mcp_headers: dict[str, str] = Field(
+        default_factory=dict,
+        description='额外请求头（JSON，如 {"Authorization": "Bearer ..."}）；网关无认证时留空',
+    )
+    ch_mcp_trust_env: bool = Field(
+        default=False,
+        description=(
+            "是否读取系统代理（HTTP_PROXY/NO_PROXY）。默认 False：本机与内网网关常被系统代理劫持，"
+            "需要走代理访问网关时才打开"
+        ),
+    )
+    ch_mcp_tool_query: str = Field(default="execute_sql", description="网关的取数工具名")
+    ch_mcp_tool_objects: str = Field(default="search_objects", description="网关的元数据工具名")
+    ch_database: str = Field(default="default", description="默认库（ch_list_tables 不传库名时提示用）")
+    ch_query_timeout_s: int = Field(default=30, ge=1, le=600, description="单条查询的 MCP 调用上限（秒）")
     ch_max_rows: int = Field(default=200, ge=10, le=5000, description="ch_query 返回给模型的最大行数")
-    ch_max_chars: int = Field(default=6000, ge=500, description="ch_query 结果的字符上限")
+    ch_max_chars: int = Field(default=6000, ge=500, description="ch_query / ch_list_tables 结果的字符上限")
     ch_export_timeout_s: int = Field(default=180, ge=10, le=3600, description="导出 parquet 的总时限")
     ch_export_max_rows: int = Field(default=1_000_000, ge=1000, description="单次导出最大行数")
     ch_export_max_mb: int = Field(default=50, ge=1, le=500, description="单次导出文件大小上限（MB）")
+    ch_export_page_rows: int = Field(
+        default=50_000,
+        ge=1000,
+        le=200_000,
+        description=(
+            "导出分页大小。MCP 只能一次返回一个 JSON（没有流式），"
+            "按页拉取以控制单次响应与内存峰值"
+        ),
+    )
+    ch_list_max_tables: int = Field(default=200, ge=1, le=1000, description="ch_list_tables 最多列出几张表")
 
     # ---------- 轨迹 ----------
     trace_payload: bool = Field(
@@ -413,8 +449,8 @@ class Settings(BaseSettings):
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
 
-    def ch_config(self) -> Any:
-        """ClickHouse 连接参数（延迟导入，未启用时不加载 driver）。"""
+    def mcp_config(self) -> Any:
+        """数据库数据源的 MCP 参数（延迟导入：未启用时不加载 MCP 适配器）。"""
         from .clickhouse.config import resolve_config
 
         return resolve_config(self)

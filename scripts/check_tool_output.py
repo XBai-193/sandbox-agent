@@ -34,10 +34,7 @@ with open("/sandbox/out/t.chart.json", "w", encoding="utf-8") as f:
 def main() -> None:
     settings = load_settings()
     settings.ch_enabled = True
-    settings.ch_host = "172.16.6.253"
-    settings.ch_port = 8123
-    settings.ch_user = "default"
-    settings.ch_password = ""
+    settings.ch_mcp_url = "http://localhost:8080/mcp"
 
     responses = [
         AIMessage(
