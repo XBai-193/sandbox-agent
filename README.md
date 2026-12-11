@@ -78,10 +78,10 @@ cd sandbox-agent
 cp .env.example .env
 #   编辑 .env：SANDBOX_AGENT_MODEL / SANDBOX_AGENT_MODEL_BASE_URL / SANDBOX_AGENT_MODEL_API_KEY
 #
-#   本机已按自建 vLLM 配好（OpenAI 兼容）：
-#   SANDBOX_AGENT_MODEL=openai:qwen3.8-27b-nvfp4
-#   SANDBOX_AGENT_MODEL_BASE_URL=http://172.16.23.100:8000/v1
-#   SANDBOX_AGENT_MODEL_API_KEY=<vLLM 服务的 key>
+#   使用自建/第三方 OpenAI 兼容网关时填入实际值（示例）：
+#   SANDBOX_AGENT_MODEL=openai:<模型名>
+#   SANDBOX_AGENT_MODEL_BASE_URL=http://<网关地址>:8000/v1
+#   SANDBOX_AGENT_MODEL_API_KEY=<网关的 key>
 #   要求：服务需启用 tool calling（vLLM 启动参数 --enable-auto-tool-choice
 #   与 --tool-call-parser hermes），否则智能体无法调用工具。
 
@@ -811,7 +811,7 @@ web/src/
 
 ```
 16:52:32 INFO  server.app    | Agent 服务启动 → http://127.0.0.1:8000
-16:52:32 INFO  server.app    | 模型 openai:qwen3.8-27b-nvfp4 @ http://172.16.23.100:8000/v1
+16:52:32 INFO  server.app    | 模型 openai:qwen3.8-27b-nvfp4 @ http://<网关地址>:8000/v1
 16:52:50 INFO  sandbox.runtime | 沙箱会话已启动（sandbox-agent-runtime:py313，1707 ms）
 16:52:52 INFO  server.manager | 会话 20261021-165248-a69d 已就绪（容器启动 3.1s，当前 1/3）
 16:53:10 INFO  server.app    | 会话 20261021-165248-a69d 收到提问：各区域销售额排名

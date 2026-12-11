@@ -5,12 +5,15 @@
 
     .venv/Scripts/python.exe skills/access-latency-report/scripts/verify_baseline.py
 
-可选 ``--ch``：额外校验 ClickHouse 主表的分档（需要能连 172.16.6.253:8123）。
+可选 ``--ch``：额外校验 ClickHouse 主表的分档。端点从环境变量
+``SANDBOX_AGENT_CH_ENDPOINT`` 读取（默认 http://localhost:8123/），
+避免把内网地址写进代码。
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import urllib.parse
 import urllib.request
@@ -95,7 +98,7 @@ def verify_clickhouse() -> bool:
     刻意不比对固定行数：这张表在持续写入/滚动，上午 5221 行、下午 4756 行都是正常的。
     真正该钉死的是"三档之和 == 成功数""成功数 ≤ 尝试数"——口径错了这里必然不成立。
     """
-    endpoint = "http://172.16.6.253:8123/"
+    endpoint = os.environ.get("SANDBOX_AGENT_CH_ENDPOINT", "http://localhost:8123/").rstrip("/") + "/"
     sql = (
         "SELECT count() AS attempts, countIf(access_success=1 AND total_latency>0) AS success, "
         "countIf(access_success=1 AND total_latency>0 AND total_latency<=15000) AS le15, "
